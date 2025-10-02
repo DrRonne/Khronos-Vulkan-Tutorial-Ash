@@ -7,12 +7,20 @@ const HEIGHT: u32 = 600;
 const ENABLE_VALIDATION_LAYERS: bool = true;
 const VALIDATION_LAYERS: [&str; 1] = ["VK_LAYER_KHRONOS_validation"];
 
+const DEVICE_EXTENSIONS: [&std::ffi::CStr; 4] = [
+    vk::KHR_SWAPCHAIN_NAME,
+    vk::KHR_SPIRV_1_4_NAME,
+    vk::KHR_SYNCHRONIZATION2_NAME,
+    vk::KHR_CREATE_RENDERPASS2_NAME,
+];
+
 pub struct Vulkan {
     glfw: Option<Glfw>,
     window: Option<PWindow>,
     entry: Option<Entry>,
 
     instance: Option<Instance>,
+    physical_device: Option<vk::PhysicalDevice>,
 }
 
 impl Vulkan {
@@ -22,6 +30,7 @@ impl Vulkan {
             window: None,
             entry: None,
             instance: None,
+            physical_device: None,
         }
     }
 
@@ -49,6 +58,7 @@ impl Vulkan {
 
     fn init_vulkan(&mut self) {
         self.create_instance();
+        self.pick_physical_device();
     }
 
     fn create_instance(&mut self) {
@@ -148,6 +158,88 @@ impl Vulkan {
                 .create_instance(&create_info, None)
                 .expect("Failed to create Vulkan instance")
         });
+    }
+
+    fn pick_physical_device(&mut self) {
+        let devices = unsafe { self.instance.as_ref().unwrap().enumerate_physical_devices() }
+            .expect("Failed to enumerate physical devices!");
+        if devices.is_empty() {
+            panic!("No Vulkan-compatible physical devices found!");
+        }
+        let mut max_score = 0;
+        'outer: for device in devices {
+            let device_properties = unsafe {
+                self.instance
+                    .as_ref()
+                    .unwrap()
+                    .get_physical_device_properties(device)
+            };
+            let device_features = unsafe {
+                self.instance
+                    .as_ref()
+                    .unwrap()
+                    .get_physical_device_features(device)
+            };
+            let queue_families = unsafe {
+                self.instance
+                    .as_ref()
+                    .unwrap()
+                    .get_physical_device_queue_family_properties(device)
+            };
+            let mut score = 0;
+
+            // Discrete GPUs have a significant performance advantage
+            if device_properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+                score += 1000;
+            }
+            // Maximum possible size of textures affects graphics quality
+            score += device_properties.limits.max_image_dimension2_d;
+            // Application can't function without geometry shaders
+            // We need version 1.3
+            if device_features.geometry_shader == vk::FALSE
+                || device_properties.api_version < vk::make_api_version(0, 1, 3, 0)
+            {
+                continue;
+            }
+
+            let has_graphics_queue = queue_families
+                .iter()
+                .any(|qf| qf.queue_flags.contains(vk::QueueFlags::GRAPHICS));
+            if !has_graphics_queue {
+                continue;
+            }
+            let available_extensions = unsafe {
+                self.instance
+                    .as_ref()
+                    .unwrap()
+                    .enumerate_device_extension_properties(device)
+            }
+            .expect("Failed to get device extension properties");
+            for extension in DEVICE_EXTENSIONS.iter() {
+                let mut extension_found = false;
+                for available_extension in available_extensions.iter() {
+                    let ext_name = unsafe {
+                        std::ffi::CStr::from_ptr(available_extension.extension_name.as_ptr())
+                    };
+                    if ext_name == *extension {
+                        extension_found = true;
+                        break;
+                    }
+                }
+                if !extension_found {
+                    continue 'outer;
+                }
+            }
+
+            if score >= max_score {
+                max_score = score;
+                self.physical_device = Some(device);
+            }
+        }
+
+        if self.physical_device.is_none() {
+            panic!("Failed to find a suitable GPU!");
+        }
     }
 
     fn main_loop(&mut self) {
