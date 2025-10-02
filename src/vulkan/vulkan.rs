@@ -4,6 +4,9 @@ use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 
+const ENABLE_VALIDATION_LAYERS: bool = true;
+const VALIDATION_LAYERS: [&str; 1] = ["VK_LAYER_KHRONOS_validation"];
+
 pub struct Vulkan {
     glfw: Option<Glfw>,
     window: Option<PWindow>,
@@ -49,6 +52,7 @@ impl Vulkan {
     }
 
     fn create_instance(&mut self) {
+        self.entry = Some(Entry::linked());
         let app_name = std::ffi::CString::new("Hello Triangle").unwrap();
         let engine_name = std::ffi::CString::new("No engine").unwrap();
         let app_info = vk::ApplicationInfo {
@@ -62,6 +66,38 @@ impl Vulkan {
             _marker: std::marker::PhantomData,
         };
 
+        // Get the required layers
+        let layer_cstrings: Vec<std::ffi::CString>;
+        let mut required_layers: Vec<*const i8> = Vec::new();
+        if ENABLE_VALIDATION_LAYERS {
+            layer_cstrings = VALIDATION_LAYERS
+                .iter()
+                .map(|layer| std::ffi::CString::new(*layer).unwrap())
+                .collect();
+            required_layers = layer_cstrings.iter().map(|layer| layer.as_ptr()).collect();
+        }
+        // Check if the required layers are supported by the Vulkan implementation.
+        let layer_properties = unsafe {
+            self.entry
+                .as_ref()
+                .unwrap()
+                .enumerate_instance_layer_properties()
+        }
+        .expect("Failed to enumerate instance layer properties");
+        for required_layer in VALIDATION_LAYERS.iter() {
+            let found = layer_properties.iter().any(|layer_property| {
+                let layer_name =
+                    unsafe { std::ffi::CStr::from_ptr(layer_property.layer_name.as_ptr()) };
+                layer_name
+                    .to_str()
+                    .map(|s| s == *required_layer)
+                    .unwrap_or(false)
+            });
+            if !found {
+                panic!("One or more required layers are not supported!");
+            }
+        }
+
         // Get required instance extensions from GLFW
         let glfw_extensions = self
             .glfw
@@ -70,7 +106,6 @@ impl Vulkan {
             .get_required_instance_extensions()
             .expect("Failed to get required GLFW extensions");
 
-        self.entry = Some(Entry::linked());
         let extension_properties = unsafe {
             self.entry
                 .as_ref()
@@ -102,6 +137,8 @@ impl Vulkan {
             p_application_info: &app_info,
             enabled_extension_count: glfw_extensions.len() as u32,
             pp_enabled_extension_names: extension_ptrs.as_ptr(),
+            enabled_layer_count: required_layers.len() as u32,
+            pp_enabled_layer_names: required_layers.as_ptr(),
             ..Default::default()
         };
         self.instance = Some(unsafe {
