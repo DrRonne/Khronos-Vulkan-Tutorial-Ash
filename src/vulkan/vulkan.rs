@@ -1,0 +1,131 @@
+use ash::{Entry, Instance, vk};
+use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
+
+const WIDTH: u32 = 800;
+const HEIGHT: u32 = 600;
+
+pub struct Vulkan {
+    glfw: Option<Glfw>,
+    window: Option<PWindow>,
+    entry: Option<Entry>,
+
+    instance: Option<Instance>,
+}
+
+impl Vulkan {
+    pub fn new() -> Self {
+        Vulkan {
+            glfw: None,
+            window: None,
+            entry: None,
+            instance: None,
+        }
+    }
+
+    pub fn run(&mut self) {
+        self.init_window();
+        self.init_vulkan();
+        self.main_loop();
+    }
+
+    fn init_window(&mut self) {
+        let mut glfw = glfw::init(fail_on_errors!()).expect("Failed to initialize GLFW");
+
+        glfw.window_hint(WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
+        glfw.window_hint(WindowHint::Resizable(false));
+
+        let (mut window, _events) = glfw
+            .create_window(WIDTH, HEIGHT, "Vulkan", glfw::WindowMode::Windowed)
+            .expect("Failed to create GLFW window");
+
+        window.set_key_polling(true);
+
+        self.glfw = Some(glfw);
+        self.window = Some(window);
+    }
+
+    fn init_vulkan(&mut self) {
+        self.create_instance();
+    }
+
+    fn create_instance(&mut self) {
+        let app_name = std::ffi::CString::new("Hello Triangle").unwrap();
+        let engine_name = std::ffi::CString::new("No engine").unwrap();
+        let app_info = vk::ApplicationInfo {
+            s_type: vk::StructureType::APPLICATION_INFO,
+            p_next: std::ptr::null(),
+            p_application_name: app_name.as_ptr(),
+            application_version: vk::make_api_version(1, 0, 0, 0),
+            p_engine_name: engine_name.as_ptr(),
+            engine_version: vk::make_api_version(1, 0, 0, 0),
+            api_version: vk::make_api_version(1, 4, 0, 0),
+            _marker: std::marker::PhantomData,
+        };
+
+        // Get required instance extensions from GLFW
+        let glfw_extensions = self
+            .glfw
+            .as_ref()
+            .unwrap()
+            .get_required_instance_extensions()
+            .expect("Failed to get required GLFW extensions");
+
+        self.entry = Some(Entry::linked());
+        let extension_properties = unsafe {
+            self.entry
+                .as_ref()
+                .unwrap()
+                .enumerate_instance_extension_properties(None)
+                .expect("Failed to enumerate instance extension properties")
+        }; // Used instead of vk::raii::Context in C++ example
+        for ext in &glfw_extensions {
+            if !extension_properties.iter().any(|extension_property| {
+                let ext_name =
+                    unsafe { std::ffi::CStr::from_ptr(extension_property.extension_name.as_ptr()) };
+                ext_name.to_str().map(|s| s == ext).unwrap_or(false)
+            }) {
+                panic!(
+                    "Extension {} not found in Vulkan extension properties!",
+                    ext
+                );
+            }
+        }
+
+        let extension_cstrings: Vec<std::ffi::CString> = glfw_extensions
+            .iter()
+            .map(|ext| std::ffi::CString::new(ext.as_str()).unwrap())
+            .collect();
+        let extension_ptrs: Vec<*const i8> =
+            extension_cstrings.iter().map(|ext| ext.as_ptr()).collect();
+
+        let create_info = vk::InstanceCreateInfo {
+            p_application_info: &app_info,
+            enabled_extension_count: glfw_extensions.len() as u32,
+            pp_enabled_extension_names: extension_ptrs.as_ptr(),
+            ..Default::default()
+        };
+        self.instance = Some(unsafe {
+            self.entry
+                .as_ref()
+                .unwrap()
+                .create_instance(&create_info, None)
+                .expect("Failed to create Vulkan instance")
+        });
+    }
+
+    fn main_loop(&mut self) {
+        while !self.window.as_ref().unwrap().should_close() {
+            self.glfw.as_mut().unwrap().poll_events();
+        }
+    }
+}
+
+impl Drop for Vulkan {
+    fn drop(&mut self) {
+        if let Some(instance) = self.instance.take() {
+            unsafe {
+                instance.destroy_instance(None);
+            }
+        }
+    }
+}
