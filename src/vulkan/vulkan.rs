@@ -1,4 +1,4 @@
-use ash::{Entry, Instance, vk};
+use ash::{Device, Entry, Instance, vk};
 use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
 
 const WIDTH: u32 = 800;
@@ -21,6 +21,8 @@ pub struct Vulkan {
 
     instance: Option<Instance>,
     physical_device: Option<vk::PhysicalDevice>,
+    device: Option<Device>,
+    graphics_queue: Option<vk::Queue>,
 }
 
 impl Vulkan {
@@ -31,6 +33,8 @@ impl Vulkan {
             entry: None,
             instance: None,
             physical_device: None,
+            device: None,
+            graphics_queue: None,
         }
     }
 
@@ -59,6 +63,7 @@ impl Vulkan {
     fn init_vulkan(&mut self) {
         self.create_instance();
         self.pick_physical_device();
+        self.create_logical_device();
     }
 
     fn create_instance(&mut self) {
@@ -242,6 +247,74 @@ impl Vulkan {
         }
     }
 
+    fn create_logical_device(&mut self) {
+        let queue_family_properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_queue_family_properties(self.physical_device.unwrap())
+        };
+        let graphics_queue_family_index = queue_family_properties
+            .iter()
+            .enumerate()
+            .find(|(_index, info)| info.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .map(|(index, _info)| index)
+            .expect("Failed to find a graphics queue family!")
+            as u32;
+        const QUEUE_PRIORITY: f32 = 1.0;
+        let device_queue_create_info = vk::DeviceQueueCreateInfo {
+            queue_family_index: graphics_queue_family_index,
+            queue_count: 1,
+            p_queue_priorities: (&QUEUE_PRIORITY as *const f32),
+            ..Default::default()
+        };
+
+        // Create feature chain
+        let mut features2 = vk::PhysicalDeviceFeatures2::default();
+        let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            p_next: std::ptr::null_mut(),
+            dynamic_rendering: vk::TRUE,
+            ..Default::default()
+        };
+        let mut extended_dynamic_state_features =
+            vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {
+                s_type: vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+                p_next: std::ptr::null_mut(),
+                extended_dynamic_state: vk::TRUE,
+                ..Default::default()
+            };
+        extended_dynamic_state_features.p_next = std::ptr::null_mut();
+        vulkan13_features.p_next = &mut extended_dynamic_state_features as *mut _ as *mut _;
+        features2.p_next = &mut vulkan13_features as *mut _ as *mut _;
+
+        let device_extension_ptrs: Vec<*const i8> =
+            DEVICE_EXTENSIONS.iter().map(|ext| ext.as_ptr()).collect();
+
+        let device_create_info = vk::DeviceCreateInfo {
+            p_next: &mut features2 as *mut _ as *const _,
+            queue_create_info_count: 1,
+            p_queue_create_infos: &device_queue_create_info,
+            enabled_extension_count: DEVICE_EXTENSIONS.len() as u32,
+            pp_enabled_extension_names: device_extension_ptrs.as_ptr(),
+            ..Default::default()
+        };
+        self.device = Some(unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .create_device(self.physical_device.unwrap(), &device_create_info, None)
+                .expect("Failed to create logical device!")
+        });
+
+        self.graphics_queue = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .get_device_queue(graphics_queue_family_index, 0)
+        });
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -251,6 +324,11 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(device) = self.device.take() {
+            unsafe {
+                device.destroy_device(None);
+            }
+        }
         if let Some(instance) = self.instance.take() {
             unsafe {
                 instance.destroy_instance(None);
