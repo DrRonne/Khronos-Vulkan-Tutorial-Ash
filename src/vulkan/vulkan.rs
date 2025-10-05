@@ -701,6 +701,32 @@ impl Vulkan {
                 .expect("Failed to create pipeline layout")
         });
 
+        let pipeline_rendering_create_info = vk::PipelineRenderingCreateInfo {
+            s_type: vk::StructureType::PIPELINE_RENDERING_CREATE_INFO,
+            color_attachment_count: 1,
+            p_color_attachment_formats: &self.swap_chain_image_format.unwrap(),
+            ..Default::default()
+        };
+        let pipeline_create_info = vk::GraphicsPipelineCreateInfo {
+            s_type: vk::StructureType::GRAPHICS_PIPELINE_CREATE_INFO,
+            p_next: &pipeline_rendering_create_info as *const _ as *const std::ffi::c_void,
+            stage_count: shader_stages.len() as u32,
+            p_stages: shader_stages.as_ptr(),
+            p_vertex_input_state: &vertex_input_info,
+            p_input_assembly_state: &input_assembly,
+            p_viewport_state: &viewport_state,
+            p_rasterization_state: &rasterizer,
+            p_multisample_state: &multisampling,
+            p_color_blend_state: &color_blending,
+            p_dynamic_state: &dynamic_state_info,
+            layout: self.pipeline_layout.unwrap(),
+            render_pass: vk::RenderPass::null(),
+            subpass: 0,
+            base_pipeline_handle: vk::Pipeline::null(),
+            base_pipeline_index: -1,
+            ..Default::default()
+        };
+
         unsafe {
             self.device
                 .as_ref()
