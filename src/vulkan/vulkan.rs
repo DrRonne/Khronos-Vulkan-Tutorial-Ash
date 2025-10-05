@@ -85,6 +85,7 @@ impl Vulkan {
         self.create_logical_device();
         self.create_swap_chain();
         self.create_image_views();
+        self.create_graphics_pipeline();
     }
 
     fn create_instance(&mut self) {
@@ -582,6 +583,10 @@ impl Vulkan {
                 .unwrap()
                 .push(image_view);
         }
+    }
+
+    fn create_graphics_pipeline(&mut self) {
+        
     }
 
     fn main_loop(&mut self) {
