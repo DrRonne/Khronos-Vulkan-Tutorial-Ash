@@ -34,6 +34,7 @@ pub struct Vulkan {
     swap_chain_extent: Option<vk::Extent2D>,
     swap_chain_image_views: Option<Vec<vk::ImageView>>,
     pipeline_layout: Option<vk::PipelineLayout>,
+    graphics_pipeline: Option<vk::Pipeline>,
 }
 
 impl Vulkan {
@@ -56,6 +57,7 @@ impl Vulkan {
             swap_chain_extent: None,
             swap_chain_image_views: None,
             pipeline_layout: None,
+            graphics_pipeline: None,
         }
     }
 
@@ -726,6 +728,13 @@ impl Vulkan {
             base_pipeline_index: -1,
             ..Default::default()
         };
+        self.graphics_pipeline = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_create_info], None)
+                .expect("Failed to create graphics pipeline")[0]
+        });
 
         unsafe {
             self.device
@@ -744,6 +753,14 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(graphics_pipeline) = self.graphics_pipeline.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_pipeline(graphics_pipeline, None);
+            }
+        }
         if let Some(pipeline_layout) = self.pipeline_layout.take() {
             unsafe {
                 self.device
