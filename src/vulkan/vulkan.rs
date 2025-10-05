@@ -35,6 +35,8 @@ pub struct Vulkan {
     swap_chain_image_views: Option<Vec<vk::ImageView>>,
     pipeline_layout: Option<vk::PipelineLayout>,
     graphics_pipeline: Option<vk::Pipeline>,
+    command_pool: Option<vk::CommandPool>,
+    command_buffer: Option<vk::CommandBuffer>,
 }
 
 impl Vulkan {
@@ -58,6 +60,8 @@ impl Vulkan {
             swap_chain_image_views: None,
             pipeline_layout: None,
             graphics_pipeline: None,
+            command_pool: None,
+            command_buffer: None,
         }
     }
 
@@ -91,6 +95,8 @@ impl Vulkan {
         self.create_swap_chain();
         self.create_image_views();
         self.create_graphics_pipeline();
+        self.create_command_pool();
+        self.create_command_buffer();
     }
 
     fn create_instance(&mut self) {
@@ -744,6 +750,203 @@ impl Vulkan {
         }
     }
 
+    fn create_command_pool(&mut self) {
+        let queue_family_properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_queue_family_properties(self.physical_device.unwrap())
+        };
+        let graphics_queue_family_index = queue_family_properties
+            .iter()
+            .enumerate()
+            .find(|(_index, info)| info.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .map(|(index, _info)| index)
+            .expect("Failed to find a graphics queue family!")
+            as u32;
+
+        let pool_create_info = vk::CommandPoolCreateInfo {
+            s_type: vk::StructureType::COMMAND_POOL_CREATE_INFO,
+            flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            queue_family_index: graphics_queue_family_index,
+            ..Default::default()
+        };
+        self.command_pool = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_command_pool(&pool_create_info, None)
+                .expect("Failed to create command pool")
+        });
+    }
+
+    fn create_command_buffer(&mut self) {
+        let alloc_info = vk::CommandBufferAllocateInfo {
+            s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
+            command_pool: self.command_pool.unwrap(),
+            level: vk::CommandBufferLevel::PRIMARY,
+            command_buffer_count: 1,
+            ..Default::default()
+        };
+        let command_buffers = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .allocate_command_buffers(&alloc_info)
+                .expect("Failed to allocate command buffers")
+        };
+        self.command_buffer = Some(command_buffers[0]);
+    }
+
+    fn transition_image_layout(
+        &self,
+        current_frame: u32,
+        command_buffer: vk::CommandBuffer,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_access_mask: vk::AccessFlags2,
+        dst_access_mask: vk::AccessFlags2,
+        src_stage_mask: vk::PipelineStageFlags2,
+        dst_stage_mask: vk::PipelineStageFlags2,
+    ) {
+        let barrier = vk::ImageMemoryBarrier2 {
+            s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
+            old_layout,
+            new_layout,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: self.swap_chain_images.as_ref().unwrap()[current_frame as usize],
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_access_mask,
+            dst_access_mask,
+            src_stage_mask,
+            dst_stage_mask,
+            ..Default::default()
+        };
+        let barriers = [barrier];
+        let dependency_info = vk::DependencyInfo {
+            s_type: vk::StructureType::DEPENDENCY_INFO,
+            dependency_flags: vk::DependencyFlags::empty(),
+            image_memory_barrier_count: 1,
+            p_image_memory_barriers: barriers.as_ptr(),
+            ..Default::default()
+        };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .cmd_pipeline_barrier2(command_buffer, &dependency_info);
+        }
+    }
+
+    fn record_command_buffer(&self, image_index: u32) {
+        let begin_info = vk::CommandBufferBeginInfo {
+            s_type: vk::StructureType::COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: vk::CommandBufferUsageFlags::empty(), // or ONE_TIME_SUBMIT
+            p_inheritance_info: std::ptr::null(),
+            ..Default::default()
+        };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .begin_command_buffer(self.command_buffer.unwrap(), &begin_info)
+                .expect("Failed to begin recording command buffer");
+        }
+        self.transition_image_layout(
+            image_index,
+            self.command_buffer.unwrap(),
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags2::empty(),
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        );
+        let clear_color = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        };
+        let attachment_info = vk::RenderingAttachmentInfo {
+            s_type: vk::StructureType::RENDERING_ATTACHMENT_INFO,
+            image_view: self.swap_chain_image_views.as_ref().unwrap()[image_index as usize],
+            image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::STORE,
+            clear_value: clear_color,
+            ..Default::default()
+        };
+        let rendering_info = vk::RenderingInfo {
+            s_type: vk::StructureType::RENDERING_INFO,
+            render_area: vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swap_chain_extent.unwrap(),
+            },
+            layer_count: 1,
+            color_attachment_count: 1,
+            p_color_attachments: &attachment_info,
+            ..Default::default()
+        };
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .cmd_begin_rendering(self.command_buffer.unwrap(), &rendering_info);
+            self.device.as_ref().unwrap().cmd_bind_pipeline(
+                self.command_buffer.unwrap(),
+                vk::PipelineBindPoint::GRAPHICS,
+                self.graphics_pipeline.unwrap(),
+            );
+            self.device.as_ref().unwrap().cmd_set_viewport(
+                self.command_buffer.unwrap(),
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.swap_chain_extent.unwrap().width as f32,
+                    height: self.swap_chain_extent.unwrap().height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            self.device.as_ref().unwrap().cmd_set_scissor(
+                self.command_buffer.unwrap(),
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.swap_chain_extent.unwrap(),
+                }],
+            );
+            self.device
+                .as_ref()
+                .unwrap()
+                .cmd_draw(self.command_buffer.unwrap(), 3, 1, 0, 0);
+            self.device
+                .as_ref()
+                .unwrap()
+                .cmd_end_rendering(self.command_buffer.unwrap());
+        }
+        self.transition_image_layout(
+            image_index,
+            self.command_buffer.unwrap(),
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags2::empty(),
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+        );
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -753,6 +956,14 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(command_pool) = self.command_pool.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_command_pool(command_pool, None);
+            }
+        }
         if let Some(graphics_pipeline) = self.graphics_pipeline.take() {
             unsafe {
                 self.device
