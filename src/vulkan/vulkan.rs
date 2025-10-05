@@ -37,6 +37,9 @@ pub struct Vulkan {
     graphics_pipeline: Option<vk::Pipeline>,
     command_pool: Option<vk::CommandPool>,
     command_buffer: Option<vk::CommandBuffer>,
+    present_complete_semaphore: Option<vk::Semaphore>,
+    render_finished_semaphore: Option<vk::Semaphore>,
+    draw_fence: Option<vk::Fence>,
 }
 
 impl Vulkan {
@@ -62,6 +65,9 @@ impl Vulkan {
             graphics_pipeline: None,
             command_pool: None,
             command_buffer: None,
+            present_complete_semaphore: None,
+            render_finished_semaphore: None,
+            draw_fence: None,
         }
     }
 
@@ -97,6 +103,7 @@ impl Vulkan {
         self.create_graphics_pipeline();
         self.create_command_pool();
         self.create_command_buffer();
+        self.create_sync_objects();
     }
 
     fn create_instance(&mut self) {
@@ -369,29 +376,38 @@ impl Vulkan {
         };
 
         // Create feature chain
-        let mut features2 = vk::PhysicalDeviceFeatures2::default();
-        let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features {
-            s_type: vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        let mut dynamic_rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
             p_next: std::ptr::null_mut(),
             dynamic_rendering: vk::TRUE,
             ..Default::default()
         };
-        let mut extended_dynamic_state_features =
-            vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {
-                s_type: vk::StructureType::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
-                p_next: std::ptr::null_mut(),
-                extended_dynamic_state: vk::TRUE,
+
+        let mut sync2_features = vk::PhysicalDeviceSynchronization2Features {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            p_next: &mut dynamic_rendering_features as *mut _ as *mut std::ffi::c_void,
+            synchronization2: vk::TRUE,
+            ..Default::default()
+        };
+
+        // 2. Define the base feature struct chain (PhysicalDeviceFeatures2)
+        let mut features2 = vk::PhysicalDeviceFeatures2 {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_FEATURES_2,
+            p_next: &mut sync2_features as *mut _ as *mut std::ffi::c_void,
+            features: vk::PhysicalDeviceFeatures {
+                // optional: enable more basic device features here
                 ..Default::default()
-            };
-        extended_dynamic_state_features.p_next = std::ptr::null_mut();
-        vulkan13_features.p_next = &mut extended_dynamic_state_features as *mut _ as *mut _;
-        features2.p_next = &mut vulkan13_features as *mut _ as *mut _;
+            },
+            ..Default::default()
+        };
 
         let device_extension_ptrs: Vec<*const i8> =
             DEVICE_EXTENSIONS.iter().map(|ext| ext.as_ptr()).collect();
 
+        // 3. Build device create info, chaining the feature chain into p_next
         let device_create_info = vk::DeviceCreateInfo {
-            p_next: &mut features2 as *mut _ as *const _,
+            s_type: vk::StructureType::DEVICE_CREATE_INFO,
+            p_next: &mut features2 as *mut _ as *const std::ffi::c_void,
             queue_create_info_count: 1,
             p_queue_create_infos: &device_queue_create_info,
             enabled_extension_count: DEVICE_EXTENSIONS.len() as u32,
@@ -810,7 +826,6 @@ impl Vulkan {
         dst_stage_mask: vk::PipelineStageFlags2,
     ) {
         let barrier = vk::ImageMemoryBarrier2 {
-            s_type: vk::StructureType::IMAGE_MEMORY_BARRIER,
             old_layout,
             new_layout,
             src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
@@ -945,17 +960,164 @@ impl Vulkan {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
         );
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .end_command_buffer(self.command_buffer.unwrap())
+                .expect("Failed to record command buffer");
+        }
+    }
+
+    fn create_sync_objects(&mut self) {
+        let semaphore_info = vk::SemaphoreCreateInfo {
+            s_type: vk::StructureType::SEMAPHORE_CREATE_INFO,
+            ..Default::default()
+        };
+        let fence_info = vk::FenceCreateInfo {
+            s_type: vk::StructureType::FENCE_CREATE_INFO,
+            flags: vk::FenceCreateFlags::SIGNALED,
+            ..Default::default()
+        };
+        self.present_complete_semaphore = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_semaphore(&semaphore_info, None)
+                .expect("Failed to create semaphore")
+        });
+        self.render_finished_semaphore = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_semaphore(&semaphore_info, None)
+                .expect("Failed to create semaphore")
+        });
+        self.draw_fence = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_fence(&fence_info, None)
+                .expect("Failed to create fence")
+        });
+    }
+
+    fn draw_frame(&mut self) {
+        let image_index;
+        unsafe {
+            (image_index, _) = self
+                .swap_chain_loader
+                .as_ref()
+                .unwrap()
+                .acquire_next_image(
+                    self.swap_chain.unwrap(),
+                    std::u64::MAX,
+                    self.present_complete_semaphore.unwrap(),
+                    vk::Fence::null(),
+                )
+                .expect("Failed to acquire next image");
+        }
+
+        self.record_command_buffer(image_index);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .reset_fences(&[self.draw_fence.unwrap()])
+                .expect("Failed to reset fence");
+
+            let submit_info = vk::SubmitInfo {
+                s_type: vk::StructureType::SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: [self.present_complete_semaphore.unwrap()].as_ptr(),
+                p_wait_dst_stage_mask: [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT].as_ptr(),
+                command_buffer_count: 1,
+                p_command_buffers: [self.command_buffer.unwrap()].as_ptr(),
+                signal_semaphore_count: 1,
+                p_signal_semaphores: [self.render_finished_semaphore.unwrap()].as_ptr(),
+                ..Default::default()
+            };
+
+            self.device
+                .as_ref()
+                .unwrap()
+                .queue_submit(
+                    self.graphics_queue.unwrap(),
+                    &[submit_info],
+                    self.draw_fence.unwrap(),
+                )
+                .expect("Failed to submit draw command buffer");
+
+            let present_info = vk::PresentInfoKHR {
+                s_type: vk::StructureType::PRESENT_INFO_KHR,
+                p_next: std::ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: [self.render_finished_semaphore.unwrap()].as_ptr(),
+                swapchain_count: 1,
+                p_swapchains: [self.swap_chain.unwrap()].as_ptr(),
+                p_image_indices: [image_index].as_ptr(),
+                p_results: std::ptr::null_mut(),
+                ..Default::default()
+            };
+
+            self.swap_chain_loader
+                .as_ref()
+                .unwrap()
+                .queue_present(self.presentation_queue.unwrap(), &present_info)
+                .expect("Failed to present swapchain image");
+
+            self.device
+                .as_ref()
+                .unwrap()
+                .wait_for_fences(&[self.draw_fence.unwrap()], true, std::u64::MAX)
+                .expect("Failed to wait for draw fence");
+        }
     }
 
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
+            self.draw_frame();
+        }
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .device_wait_idle()
+                .expect("Failed to wait device idle");
         }
     }
 }
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(draw_fence) = self.draw_fence.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_fence(draw_fence, None);
+            }
+        }
+        if let Some(render_finished_semaphore) = self.render_finished_semaphore.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_semaphore(render_finished_semaphore, None);
+            }
+        }
+        if let Some(present_complete_semaphore) = self.present_complete_semaphore.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_semaphore(present_complete_semaphore, None);
+            }
+        }
         if let Some(command_pool) = self.command_pool.take() {
             unsafe {
                 self.device
