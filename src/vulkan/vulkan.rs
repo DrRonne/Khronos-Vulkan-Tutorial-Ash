@@ -31,6 +31,7 @@ pub struct Vulkan {
     swap_chain_images: Option<Vec<vk::Image>>,
     swap_chain_image_format: Option<vk::Format>,
     swap_chain_extent: Option<vk::Extent2D>,
+    swap_chain_image_views: Option<Vec<vk::ImageView>>,
 }
 
 impl Vulkan {
@@ -51,6 +52,7 @@ impl Vulkan {
             swap_chain_images: None,
             swap_chain_image_format: None,
             swap_chain_extent: None,
+            swap_chain_image_views: None,
         }
     }
 
@@ -82,6 +84,7 @@ impl Vulkan {
         self.pick_physical_device();
         self.create_logical_device();
         self.create_swap_chain();
+        self.create_image_views();
     }
 
     fn create_instance(&mut self) {
@@ -547,6 +550,40 @@ impl Vulkan {
         self.swap_chain_extent = Some(swap_chain_extent);
     }
 
+    fn create_image_views(&mut self) {
+        let image_view_create_info = vk::ImageViewCreateInfo {
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: self.swap_chain_image_format.unwrap(),
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            ..Default::default()
+        };
+
+        self.swap_chain_image_views = Some(Vec::new());
+        for &image in self.swap_chain_images.as_ref().unwrap() {
+            let create_info = vk::ImageViewCreateInfo {
+                image: image,
+                ..image_view_create_info
+            };
+            let image_view = unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .create_image_view(&create_info, None)
+                    .expect("Failed to create image view")
+            };
+            self.swap_chain_image_views
+                .as_mut()
+                .unwrap()
+                .push(image_view);
+        }
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -556,6 +593,16 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(image_views) = self.swap_chain_image_views.take() {
+            for image_view in image_views {
+                unsafe {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_image_view(image_view, None);
+                }
+            }
+        }
         if let Some(swap_chain) = self.swap_chain.take() {
             unsafe {
                 self.swap_chain_loader
