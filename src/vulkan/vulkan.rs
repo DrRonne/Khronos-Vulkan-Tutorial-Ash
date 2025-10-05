@@ -7,11 +7,12 @@ const HEIGHT: u32 = 600;
 const ENABLE_VALIDATION_LAYERS: bool = true;
 const VALIDATION_LAYERS: [&str; 1] = ["VK_LAYER_KHRONOS_validation"];
 
-const DEVICE_EXTENSIONS: [&std::ffi::CStr; 4] = [
+const DEVICE_EXTENSIONS: [&std::ffi::CStr; 5] = [
     vk::KHR_SWAPCHAIN_NAME,
     vk::KHR_SPIRV_1_4_NAME,
     vk::KHR_SYNCHRONIZATION2_NAME,
     vk::KHR_CREATE_RENDERPASS2_NAME,
+    vk::KHR_SHADER_DRAW_PARAMETERS_NAME,
 ];
 
 pub struct Vulkan {
@@ -585,8 +586,53 @@ impl Vulkan {
         }
     }
 
+    fn read_file(&self, path: &std::path::Path) -> Vec<u8> {
+        std::fs::read(path).expect("Failed to read file")
+    }
+
+    fn create_shader_module(&self, code: Vec<u8>) -> vk::ShaderModule {
+        let create_info = vk::ShaderModuleCreateInfo {
+            code_size: code.len(),
+            p_code: code.as_ptr() as *const u32,
+            ..Default::default()
+        };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_shader_module(&create_info, None)
+                .expect("Failed to create shader module")
+        }
+    }
+
     fn create_graphics_pipeline(&mut self) {
-        
+        let shader_module = self.create_shader_module(
+            self.read_file(std::path::Path::new("src/vulkan/shaders/shader.spv")),
+        );
+        let vert_p_name = std::ffi::CString::new("vertMain").unwrap();
+        let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo {
+            s_type: vk::StructureType::PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage: vk::ShaderStageFlags::VERTEX,
+            module: shader_module,
+            p_name: vert_p_name.as_ptr(),
+            ..Default::default()
+        };
+        let frag_p_name = std::ffi::CString::new("fragMain").unwrap();
+        let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo {
+            s_type: vk::StructureType::PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage: vk::ShaderStageFlags::FRAGMENT,
+            module: shader_module,
+            p_name: frag_p_name.as_ptr(),
+            ..Default::default()
+        };
+        let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .destroy_shader_module(shader_module, None);
+        }
     }
 
     fn main_loop(&mut self) {
