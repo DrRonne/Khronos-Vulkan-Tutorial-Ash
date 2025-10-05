@@ -1,4 +1,4 @@
-use ash::{Device, Entry, Instance, vk};
+use ash::{Device, Entry, Instance, khr::surface, vk, vk::Handle};
 use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
 
 const WIDTH: u32 = 800;
@@ -23,6 +23,9 @@ pub struct Vulkan {
     physical_device: Option<vk::PhysicalDevice>,
     device: Option<Device>,
     graphics_queue: Option<vk::Queue>,
+    surface: Option<vk::SurfaceKHR>,
+    surface_loader: Option<surface::Instance>,
+    presentation_queue: Option<vk::Queue>,
 }
 
 impl Vulkan {
@@ -35,6 +38,9 @@ impl Vulkan {
             physical_device: None,
             device: None,
             graphics_queue: None,
+            surface: None,
+            surface_loader: None,
+            presentation_queue: None,
         }
     }
 
@@ -62,6 +68,7 @@ impl Vulkan {
 
     fn init_vulkan(&mut self) {
         self.create_instance();
+        self.create_surface();
         self.pick_physical_device();
         self.create_logical_device();
     }
@@ -254,6 +261,7 @@ impl Vulkan {
                 .unwrap()
                 .get_physical_device_queue_family_properties(self.physical_device.unwrap())
         };
+        // Find graphics queue family index
         let graphics_queue_family_index = queue_family_properties
             .iter()
             .enumerate()
@@ -261,6 +269,71 @@ impl Vulkan {
             .map(|(index, _info)| index)
             .expect("Failed to find a graphics queue family!")
             as u32;
+
+        // Determine a queue family index that supports present
+        let surface = self.surface.unwrap();
+        let physical_device = self.physical_device.unwrap();
+
+        // First, check if the graphics queue family supports present
+        let supports_present = unsafe {
+            self.surface_loader
+                .as_ref()
+                .unwrap()
+                .get_physical_device_surface_support(
+                    physical_device,
+                    graphics_queue_family_index,
+                    surface,
+                )
+                .expect("Failed to query surface support")
+        };
+
+        let mut presentation_queue_family_index = if supports_present {
+            graphics_queue_family_index
+        } else {
+            queue_family_properties.len() as u32
+        };
+
+        // If not, look for a family that supports both graphics and present
+        if presentation_queue_family_index == queue_family_properties.len() as u32 {
+            for (i, info) in queue_family_properties.iter().enumerate() {
+                let supports_graphics = info.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+                let supports_present = unsafe {
+                    self.surface_loader
+                        .as_ref()
+                        .unwrap()
+                        .get_physical_device_surface_support(physical_device, i as u32, surface)
+                        .expect("Failed to query surface support")
+                };
+                if supports_graphics && supports_present {
+                    presentation_queue_family_index = i as u32;
+                    break;
+                }
+            }
+        }
+
+        // If still not found, look for any family that supports present
+        if presentation_queue_family_index == queue_family_properties.len() as u32 {
+            for (i, _info) in queue_family_properties.iter().enumerate() {
+                let supports_present = unsafe {
+                    self.surface_loader
+                        .as_ref()
+                        .unwrap()
+                        .get_physical_device_surface_support(physical_device, i as u32, surface)
+                        .expect("Failed to query surface support")
+                };
+                if supports_present {
+                    presentation_queue_family_index = i as u32;
+                    break;
+                }
+            }
+        }
+
+        // If either index is invalid, terminate
+        if graphics_queue_family_index == queue_family_properties.len() as u32
+            || presentation_queue_family_index == queue_family_properties.len() as u32
+        {
+            panic!("Could not find a queue for graphics or present -> terminating");
+        }
         const QUEUE_PRIORITY: f32 = 1.0;
         let device_queue_create_info = vk::DeviceQueueCreateInfo {
             queue_family_index: graphics_queue_family_index,
@@ -313,6 +386,34 @@ impl Vulkan {
                 .unwrap()
                 .get_device_queue(graphics_queue_family_index, 0)
         });
+        self.presentation_queue = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .get_device_queue(presentation_queue_family_index, 0)
+        });
+    }
+
+    fn create_surface(&mut self) {
+        self.surface_loader = Some(surface::Instance::new(
+            self.entry.as_ref().unwrap(),
+            self.instance.as_ref().unwrap(),
+        ));
+        let instance = self.instance.as_ref().unwrap().handle();
+        let window = self.window.as_ref().unwrap();
+
+        let mut surface = vk::SurfaceKHR::null();
+        let result = unsafe {
+            window.create_window_surface(
+                instance.as_raw() as *mut _,
+                std::ptr::null(),
+                &mut surface as *mut vk::SurfaceKHR as *mut _,
+            )
+        };
+        if result != vk::Result::SUCCESS.as_raw() {
+            panic!("Failed to create window surface: {:?}", result);
+        }
+        self.surface = Some(surface);
     }
 
     fn main_loop(&mut self) {
@@ -327,6 +428,14 @@ impl Drop for Vulkan {
         if let Some(device) = self.device.take() {
             unsafe {
                 device.destroy_device(None);
+            }
+        }
+        if let Some(surface) = self.surface.take() {
+            unsafe {
+                self.surface_loader
+                    .as_ref()
+                    .unwrap()
+                    .destroy_surface(surface, None);
             }
         }
         if let Some(instance) = self.instance.take() {
