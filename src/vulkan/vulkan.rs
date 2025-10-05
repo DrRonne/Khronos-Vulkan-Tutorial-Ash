@@ -26,6 +26,11 @@ pub struct Vulkan {
     surface: Option<vk::SurfaceKHR>,
     surface_loader: Option<surface::Instance>,
     presentation_queue: Option<vk::Queue>,
+    swap_chain_loader: Option<ash::khr::swapchain::Device>,
+    swap_chain: Option<vk::SwapchainKHR>,
+    swap_chain_images: Option<Vec<vk::Image>>,
+    swap_chain_image_format: Option<vk::Format>,
+    swap_chain_extent: Option<vk::Extent2D>,
 }
 
 impl Vulkan {
@@ -41,6 +46,11 @@ impl Vulkan {
             surface: None,
             surface_loader: None,
             presentation_queue: None,
+            swap_chain_loader: None,
+            swap_chain: None,
+            swap_chain_images: None,
+            swap_chain_image_format: None,
+            swap_chain_extent: None,
         }
     }
 
@@ -71,6 +81,7 @@ impl Vulkan {
         self.create_surface();
         self.pick_physical_device();
         self.create_logical_device();
+        self.create_swap_chain();
     }
 
     fn create_instance(&mut self) {
@@ -416,6 +427,126 @@ impl Vulkan {
         self.surface = Some(surface);
     }
 
+    fn choose_swap_surface_format(
+        &self,
+        available_formats: Vec<vk::SurfaceFormatKHR>,
+    ) -> vk::SurfaceFormatKHR {
+        for available_format in &available_formats {
+            if available_format.format == vk::Format::B8G8R8A8_SRGB
+                && available_format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            {
+                return *available_format;
+            }
+        }
+        available_formats[0]
+    }
+
+    fn choose_swap_extent(&self, capabilities: vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
+        if capabilities.current_extent.width != u32::MAX {
+            capabilities.current_extent
+        } else {
+            let width = WIDTH.clamp(
+                capabilities.min_image_extent.width,
+                capabilities.max_image_extent.width,
+            );
+            let height = HEIGHT.clamp(
+                capabilities.min_image_extent.height,
+                capabilities.max_image_extent.height,
+            );
+            vk::Extent2D { width, height }
+        }
+    }
+
+    fn choose_swap_present_mode(&self) -> vk::PresentModeKHR {
+        let available_present_modes = unsafe {
+            self.surface_loader
+                .as_ref()
+                .unwrap()
+                .get_physical_device_surface_present_modes(
+                    self.physical_device.unwrap(),
+                    self.surface.unwrap(),
+                )
+                .expect("Failed to get present modes")
+        };
+        for &available_present_mode in &available_present_modes {
+            if available_present_mode == vk::PresentModeKHR::MAILBOX {
+                return available_present_mode;
+            }
+        }
+        vk::PresentModeKHR::FIFO
+    }
+
+    fn create_swap_chain(&mut self) {
+        let surface_capabilities = unsafe {
+            self.surface_loader
+                .as_ref()
+                .unwrap()
+                .get_physical_device_surface_capabilities(
+                    self.physical_device.unwrap(),
+                    self.surface.unwrap(),
+                )
+                .expect("Failed to get surface capabilities")
+        };
+        let formats = unsafe {
+            self.surface_loader
+                .as_ref()
+                .unwrap()
+                .get_physical_device_surface_formats(
+                    self.physical_device.unwrap(),
+                    self.surface.unwrap(),
+                )
+                .expect("Failed to get surface formats")
+        };
+        let swap_chain_surface_format = self.choose_swap_surface_format(formats);
+        let swap_chain_extent = self.choose_swap_extent(surface_capabilities);
+        let mut min_image_count = std::cmp::max(3, surface_capabilities.min_image_count);
+        min_image_count = if surface_capabilities.max_image_count > 0
+            && min_image_count > surface_capabilities.max_image_count
+        {
+            surface_capabilities.max_image_count
+        } else {
+            min_image_count
+        };
+
+        let swap_chain_create_info = vk::SwapchainCreateInfoKHR {
+            flags: vk::SwapchainCreateFlagsKHR::empty(),
+            surface: self.surface.unwrap(),
+            min_image_count: min_image_count,
+            image_format: swap_chain_surface_format.format,
+            image_color_space: swap_chain_surface_format.color_space,
+            image_extent: swap_chain_extent,
+            image_array_layers: 1,
+            image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            pre_transform: surface_capabilities.current_transform,
+            composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            present_mode: self.choose_swap_present_mode(),
+            clipped: vk::TRUE,
+            old_swapchain: vk::SwapchainKHR::null(),
+            ..Default::default()
+        };
+        self.swap_chain_loader = Some(ash::khr::swapchain::Device::new(
+            self.instance.as_ref().unwrap(),
+            self.device.as_ref().unwrap(),
+        ));
+        self.swap_chain = Some(unsafe {
+            self.swap_chain_loader
+                .as_ref()
+                .unwrap()
+                .create_swapchain(&swap_chain_create_info, None)
+                .expect("Failed to create swap chain")
+        });
+        self.swap_chain_images = Some(unsafe {
+            self.swap_chain_loader
+                .as_ref()
+                .unwrap()
+                .get_swapchain_images(self.swap_chain.unwrap())
+                .expect("Failed to get swap chain images")
+        });
+        self.swap_chain_image_format = Some(swap_chain_surface_format.format);
+        self.swap_chain_extent = Some(swap_chain_extent);
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -425,6 +556,14 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if let Some(swap_chain) = self.swap_chain.take() {
+            unsafe {
+                self.swap_chain_loader
+                    .as_ref()
+                    .unwrap()
+                    .destroy_swapchain(swap_chain, None);
+            }
+        }
         if let Some(device) = self.device.take() {
             unsafe {
                 device.destroy_device(None);
