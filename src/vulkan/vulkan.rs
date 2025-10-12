@@ -15,6 +15,8 @@ const DEVICE_EXTENSIONS: [&std::ffi::CStr; 5] = [
     vk::KHR_SHADER_DRAW_PARAMETERS_NAME,
 ];
 
+const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
 pub struct Vulkan {
     glfw: Option<Glfw>,
     window: Option<PWindow>,
@@ -36,10 +38,12 @@ pub struct Vulkan {
     pipeline_layout: Option<vk::PipelineLayout>,
     graphics_pipeline: Option<vk::Pipeline>,
     command_pool: Option<vk::CommandPool>,
-    command_buffer: Option<vk::CommandBuffer>,
-    present_complete_semaphore: Option<vk::Semaphore>,
-    render_finished_semaphore: Option<vk::Semaphore>,
-    draw_fence: Option<vk::Fence>,
+    command_buffers: Option<Vec<vk::CommandBuffer>>,
+    present_complete_semaphores: Option<Vec<vk::Semaphore>>,
+    render_finished_semaphores: Option<Vec<vk::Semaphore>>,
+    in_flight_fences: Option<Vec<vk::Fence>>,
+    current_frame: usize,
+    semaphore_index: usize,
 }
 
 impl Vulkan {
@@ -64,10 +68,12 @@ impl Vulkan {
             pipeline_layout: None,
             graphics_pipeline: None,
             command_pool: None,
-            command_buffer: None,
-            present_complete_semaphore: None,
-            render_finished_semaphore: None,
-            draw_fence: None,
+            command_buffers: None,
+            present_complete_semaphores: None,
+            render_finished_semaphores: None,
+            in_flight_fences: None,
+            current_frame: 0,
+            semaphore_index: 0,
         }
     }
 
@@ -102,7 +108,7 @@ impl Vulkan {
         self.create_image_views();
         self.create_graphics_pipeline();
         self.create_command_pool();
-        self.create_command_buffer();
+        self.create_command_buffers();
         self.create_sync_objects();
     }
 
@@ -796,12 +802,12 @@ impl Vulkan {
         });
     }
 
-    fn create_command_buffer(&mut self) {
+    fn create_command_buffers(&mut self) {
         let alloc_info = vk::CommandBufferAllocateInfo {
             s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
             command_pool: self.command_pool.unwrap(),
             level: vk::CommandBufferLevel::PRIMARY,
-            command_buffer_count: 1,
+            command_buffer_count: MAX_FRAMES_IN_FLIGHT as u32,
             ..Default::default()
         };
         let command_buffers = unsafe {
@@ -811,7 +817,7 @@ impl Vulkan {
                 .allocate_command_buffers(&alloc_info)
                 .expect("Failed to allocate command buffers")
         };
-        self.command_buffer = Some(command_buffers[0]);
+        self.command_buffers = Some(command_buffers);
     }
 
     fn transition_image_layout(
@@ -872,12 +878,15 @@ impl Vulkan {
             self.device
                 .as_ref()
                 .unwrap()
-                .begin_command_buffer(self.command_buffer.unwrap(), &begin_info)
+                .begin_command_buffer(
+                    self.command_buffers.as_ref().unwrap()[self.current_frame],
+                    &begin_info,
+                )
                 .expect("Failed to begin recording command buffer");
         }
         self.transition_image_layout(
             image_index,
-            self.command_buffer.unwrap(),
+            self.command_buffers.as_ref().unwrap()[self.current_frame],
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::AccessFlags2::empty(),
@@ -912,17 +921,17 @@ impl Vulkan {
         };
 
         unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .cmd_begin_rendering(self.command_buffer.unwrap(), &rendering_info);
+            self.device.as_ref().unwrap().cmd_begin_rendering(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                &rendering_info,
+            );
             self.device.as_ref().unwrap().cmd_bind_pipeline(
-                self.command_buffer.unwrap(),
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
                 vk::PipelineBindPoint::GRAPHICS,
                 self.graphics_pipeline.unwrap(),
             );
             self.device.as_ref().unwrap().cmd_set_viewport(
-                self.command_buffer.unwrap(),
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
                 0,
                 &[vk::Viewport {
                     x: 0.0,
@@ -934,25 +943,28 @@ impl Vulkan {
                 }],
             );
             self.device.as_ref().unwrap().cmd_set_scissor(
-                self.command_buffer.unwrap(),
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
                 0,
                 &[vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: self.swap_chain_extent.unwrap(),
                 }],
             );
+            self.device.as_ref().unwrap().cmd_draw(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                3,
+                1,
+                0,
+                0,
+            );
             self.device
                 .as_ref()
                 .unwrap()
-                .cmd_draw(self.command_buffer.unwrap(), 3, 1, 0, 0);
-            self.device
-                .as_ref()
-                .unwrap()
-                .cmd_end_rendering(self.command_buffer.unwrap());
+                .cmd_end_rendering(self.command_buffers.as_ref().unwrap()[self.current_frame]);
         }
         self.transition_image_layout(
             image_index,
-            self.command_buffer.unwrap(),
+            self.command_buffers.as_ref().unwrap()[self.current_frame],
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageLayout::PRESENT_SRC_KHR,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
@@ -964,45 +976,80 @@ impl Vulkan {
             self.device
                 .as_ref()
                 .unwrap()
-                .end_command_buffer(self.command_buffer.unwrap())
+                .end_command_buffer(self.command_buffers.as_ref().unwrap()[self.current_frame])
                 .expect("Failed to record command buffer");
         }
     }
 
+    fn create_semaphore(&mut self) -> vk::Semaphore {
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo {
+                        s_type: vk::StructureType::SEMAPHORE_CREATE_INFO,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .expect("Failed to create semaphore")
+        }
+    }
+
     fn create_sync_objects(&mut self) {
-        let semaphore_info = vk::SemaphoreCreateInfo {
-            s_type: vk::StructureType::SEMAPHORE_CREATE_INFO,
-            ..Default::default()
-        };
-        let fence_info = vk::FenceCreateInfo {
-            s_type: vk::StructureType::FENCE_CREATE_INFO,
-            flags: vk::FenceCreateFlags::SIGNALED,
-            ..Default::default()
-        };
-        self.present_complete_semaphore = Some(unsafe {
-            self.device
-                .as_ref()
+        self.present_complete_semaphores = Some(Vec::new());
+        self.render_finished_semaphores = Some(Vec::new());
+        for _ in 0..self.swap_chain_images.as_ref().unwrap().len() {
+            let present_semaphore = self.create_semaphore();
+            let render_semaphore = self.create_semaphore();
+            self.present_complete_semaphores
+                .as_mut()
                 .unwrap()
-                .create_semaphore(&semaphore_info, None)
-                .expect("Failed to create semaphore")
-        });
-        self.render_finished_semaphore = Some(unsafe {
-            self.device
-                .as_ref()
+                .push(present_semaphore);
+            self.render_finished_semaphores
+                .as_mut()
                 .unwrap()
-                .create_semaphore(&semaphore_info, None)
-                .expect("Failed to create semaphore")
-        });
-        self.draw_fence = Some(unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .create_fence(&fence_info, None)
-                .expect("Failed to create fence")
-        });
+                .push(render_semaphore);
+        }
+
+        self.in_flight_fences = Some(
+            std::iter::repeat_with(|| unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .create_fence(
+                        &vk::FenceCreateInfo {
+                            s_type: vk::StructureType::FENCE_CREATE_INFO,
+                            flags: vk::FenceCreateFlags::SIGNALED,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .expect("Failed to create fence")
+            })
+            .take(MAX_FRAMES_IN_FLIGHT)
+            .collect::<Vec<_>>(),
+        );
     }
 
     fn draw_frame(&mut self) {
+        loop {
+            match unsafe {
+                self.device.as_ref().unwrap().wait_for_fences(
+                    &[self.in_flight_fences.as_ref().unwrap()[self.current_frame]],
+                    true,
+                    std::u64::MAX,
+                )
+            } {
+                Ok(()) => {
+                    break;
+                }
+                Err(error) => {
+                    panic!("Error from device.waitForFences: {:?}", error);
+                }
+            }
+        }
         let image_index;
         unsafe {
             (image_index, _) = self
@@ -1012,31 +1059,40 @@ impl Vulkan {
                 .acquire_next_image(
                     self.swap_chain.unwrap(),
                     std::u64::MAX,
-                    self.present_complete_semaphore.unwrap(),
+                    self.present_complete_semaphores.as_ref().unwrap()[self.semaphore_index],
                     vk::Fence::null(),
                 )
                 .expect("Failed to acquire next image");
         }
 
-        self.record_command_buffer(image_index);
-
         unsafe {
             self.device
                 .as_ref()
                 .unwrap()
-                .reset_fences(&[self.draw_fence.unwrap()])
+                .reset_fences(&[self.in_flight_fences.as_ref().unwrap()[self.current_frame]])
                 .expect("Failed to reset fence");
+        }
 
+        self.record_command_buffer(image_index);
+
+        unsafe {
             let submit_info = vk::SubmitInfo {
                 s_type: vk::StructureType::SUBMIT_INFO,
                 p_next: std::ptr::null(),
                 wait_semaphore_count: 1,
-                p_wait_semaphores: [self.present_complete_semaphore.unwrap()].as_ptr(),
+                p_wait_semaphores: [
+                    self.present_complete_semaphores.as_ref().unwrap()[self.semaphore_index]
+                ]
+                .as_ptr(),
                 p_wait_dst_stage_mask: [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT].as_ptr(),
                 command_buffer_count: 1,
-                p_command_buffers: [self.command_buffer.unwrap()].as_ptr(),
+                p_command_buffers: [self.command_buffers.as_ref().unwrap()[self.current_frame]]
+                    .as_ptr(),
                 signal_semaphore_count: 1,
-                p_signal_semaphores: [self.render_finished_semaphore.unwrap()].as_ptr(),
+                p_signal_semaphores: [
+                    self.render_finished_semaphores.as_ref().unwrap()[image_index as usize]
+                ]
+                .as_ptr(),
                 ..Default::default()
             };
 
@@ -1046,7 +1102,7 @@ impl Vulkan {
                 .queue_submit(
                     self.graphics_queue.unwrap(),
                     &[submit_info],
-                    self.draw_fence.unwrap(),
+                    self.in_flight_fences.as_ref().unwrap()[self.current_frame],
                 )
                 .expect("Failed to submit draw command buffer");
 
@@ -1054,7 +1110,10 @@ impl Vulkan {
                 s_type: vk::StructureType::PRESENT_INFO_KHR,
                 p_next: std::ptr::null(),
                 wait_semaphore_count: 1,
-                p_wait_semaphores: [self.render_finished_semaphore.unwrap()].as_ptr(),
+                p_wait_semaphores: [
+                    self.render_finished_semaphores.as_ref().unwrap()[image_index as usize]
+                ]
+                .as_ptr(),
                 swapchain_count: 1,
                 p_swapchains: [self.swap_chain.unwrap()].as_ptr(),
                 p_image_indices: [image_index].as_ptr(),
@@ -1067,13 +1126,11 @@ impl Vulkan {
                 .unwrap()
                 .queue_present(self.presentation_queue.unwrap(), &present_info)
                 .expect("Failed to present swapchain image");
-
-            self.device
-                .as_ref()
-                .unwrap()
-                .wait_for_fences(&[self.draw_fence.unwrap()], true, std::u64::MAX)
-                .expect("Failed to wait for draw fence");
         }
+
+        self.current_frame = (self.current_frame + 1) % MAX_FRAMES_IN_FLIGHT;
+        self.semaphore_index =
+            (self.semaphore_index + 1) % self.present_complete_semaphores.as_ref().unwrap().len();
     }
 
     fn main_loop(&mut self) {
@@ -1094,28 +1151,34 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
-        if let Some(draw_fence) = self.draw_fence.take() {
+        if let Some(in_flight_fences) = self.in_flight_fences.take() {
             unsafe {
-                self.device
-                    .as_ref()
-                    .unwrap()
-                    .destroy_fence(draw_fence, None);
+                for in_flight_fence in in_flight_fences {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_fence(in_flight_fence, None);
+                }
             }
         }
-        if let Some(render_finished_semaphore) = self.render_finished_semaphore.take() {
+        if let Some(render_finished_semaphores) = self.render_finished_semaphores.take() {
             unsafe {
-                self.device
-                    .as_ref()
-                    .unwrap()
-                    .destroy_semaphore(render_finished_semaphore, None);
+                for render_finished_semaphore in render_finished_semaphores {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_semaphore(render_finished_semaphore, None);
+                }
             }
         }
-        if let Some(present_complete_semaphore) = self.present_complete_semaphore.take() {
+        if let Some(present_complete_semaphores) = self.present_complete_semaphores.take() {
             unsafe {
-                self.device
-                    .as_ref()
-                    .unwrap()
-                    .destroy_semaphore(present_complete_semaphore, None);
+                for present_complete_semaphore in present_complete_semaphores {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_semaphore(present_complete_semaphore, None);
+                }
             }
         }
         if let Some(command_pool) = self.command_pool.take() {
