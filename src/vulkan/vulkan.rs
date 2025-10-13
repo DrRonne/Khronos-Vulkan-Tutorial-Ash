@@ -1,5 +1,9 @@
 use ash::{Device, Entry, Instance, khr::surface, vk, vk::Handle};
 use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
@@ -44,6 +48,7 @@ pub struct Vulkan {
     in_flight_fences: Option<Vec<vk::Fence>>,
     current_frame: usize,
     semaphore_index: usize,
+    framebuffer_resized: Arc<AtomicBool>,
 }
 
 impl Vulkan {
@@ -74,6 +79,7 @@ impl Vulkan {
             in_flight_fences: None,
             current_frame: 0,
             semaphore_index: 0,
+            framebuffer_resized: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -87,11 +93,20 @@ impl Vulkan {
         let mut glfw = glfw::init(fail_on_errors!()).expect("Failed to initialize GLFW");
 
         glfw.window_hint(WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
-        glfw.window_hint(WindowHint::Resizable(false));
+        glfw.window_hint(WindowHint::Resizable(true));
 
         let (mut window, _events) = glfw
             .create_window(WIDTH, HEIGHT, "Vulkan", glfw::WindowMode::Windowed)
             .expect("Failed to create GLFW window");
+
+        // Clone the Arc so the callback has its own reference
+        let resize_flag = Arc::clone(&self.framebuffer_resized);
+
+        window.set_framebuffer_size_callback(
+            move |_window: &mut glfw::Window, _w: i32, _h: i32| {
+                resize_flag.store(true, Ordering::SeqCst);
+            },
+        );
 
         window.set_key_polling(true);
 
@@ -1121,16 +1136,65 @@ impl Vulkan {
                 ..Default::default()
             };
 
-            self.swap_chain_loader
+            let suboptimal = self
+                .swap_chain_loader
                 .as_ref()
                 .unwrap()
                 .queue_present(self.presentation_queue.unwrap(), &present_info)
                 .expect("Failed to present swapchain image");
+            if suboptimal
+                || self
+                    .framebuffer_resized
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.recreate_swap_chain();
+            }
         }
 
         self.current_frame = (self.current_frame + 1) % MAX_FRAMES_IN_FLIGHT;
         self.semaphore_index =
             (self.semaphore_index + 1) % self.present_complete_semaphores.as_ref().unwrap().len();
+    }
+
+    fn cleanup_swap_chain(&mut self) {
+        if let Some(image_views) = self.swap_chain_image_views.take() {
+            for image_view in image_views {
+                unsafe {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_image_view(image_view, None);
+                }
+            }
+        }
+        if let Some(swap_chain) = self.swap_chain.take() {
+            unsafe {
+                self.swap_chain_loader
+                    .as_ref()
+                    .unwrap()
+                    .destroy_swapchain(swap_chain, None);
+            }
+        }
+    }
+
+    fn recreate_swap_chain(&mut self) {
+        let (mut width, mut height) = self.window.as_ref().unwrap().get_framebuffer_size();
+        while width == 0 || height == 0 {
+            (width, height) = self.window.as_ref().unwrap().get_framebuffer_size();
+            self.glfw.as_mut().unwrap().wait_events();
+        }
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .device_wait_idle()
+                .expect("Failed to wait device idle");
+        }
+
+        self.cleanup_swap_chain();
+
+        self.create_swap_chain();
+        self.create_image_views();
     }
 
     fn main_loop(&mut self) {
@@ -1205,24 +1269,7 @@ impl Drop for Vulkan {
                     .destroy_pipeline_layout(pipeline_layout, None);
             }
         }
-        if let Some(image_views) = self.swap_chain_image_views.take() {
-            for image_view in image_views {
-                unsafe {
-                    self.device
-                        .as_ref()
-                        .unwrap()
-                        .destroy_image_view(image_view, None);
-                }
-            }
-        }
-        if let Some(swap_chain) = self.swap_chain.take() {
-            unsafe {
-                self.swap_chain_loader
-                    .as_ref()
-                    .unwrap()
-                    .destroy_swapchain(swap_chain, None);
-            }
-        }
+        self.cleanup_swap_chain();
         if let Some(device) = self.device.take() {
             unsafe {
                 device.destroy_device(None);
