@@ -5,6 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::vulkan::vertex::Vertex;
+
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
 
@@ -653,6 +655,16 @@ impl Vulkan {
     }
 
     fn create_graphics_pipeline(&mut self) {
+        let binding_description = Vertex::get_binding_description();
+        let attribute_descriptions = Vertex::get_attribute_descriptions();
+        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo {
+            s_type: vk::StructureType::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &binding_description,
+            vertex_attribute_description_count: attribute_descriptions.len() as u32,
+            p_vertex_attribute_descriptions: attribute_descriptions.as_ptr(),
+            ..Default::default()
+        };
         let shader_module = self.create_shader_module(
             self.read_file(std::path::Path::new("src/vulkan/shaders/shader.spv")),
         );
