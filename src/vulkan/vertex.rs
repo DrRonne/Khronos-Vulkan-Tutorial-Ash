@@ -2,7 +2,7 @@ use ash::vk;
 use glm::{Vector2, Vector3, vec2, vec3};
 use memoffset::offset_of;
 
-const VERTICES: [Vertex; 3] = [
+pub const VERTICES: [Vertex; 3] = [
     Vertex {
         pos: vec2(0.0, -0.5),
         color: vec3(1.0, 0.0, 0.0),

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::vulkan::vertex::Vertex;
+use crate::vulkan::vertex::{VERTICES, Vertex};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
@@ -51,6 +51,8 @@ pub struct Vulkan {
     current_frame: usize,
     semaphore_index: usize,
     framebuffer_resized: Arc<AtomicBool>,
+    vertex_buffer: Option<vk::Buffer>,
+    vertex_buffer_memory: Option<vk::DeviceMemory>,
 }
 
 impl Vulkan {
@@ -82,6 +84,8 @@ impl Vulkan {
             current_frame: 0,
             semaphore_index: 0,
             framebuffer_resized: Arc::new(AtomicBool::new(false)),
+            vertex_buffer: None,
+            vertex_buffer_memory: None,
         }
     }
 
@@ -125,6 +129,7 @@ impl Vulkan {
         self.create_image_views();
         self.create_graphics_pipeline();
         self.create_command_pool();
+        self.create_vertex_buffer();
         self.create_command_buffers();
         self.create_sync_objects();
     }
@@ -655,16 +660,6 @@ impl Vulkan {
     }
 
     fn create_graphics_pipeline(&mut self) {
-        let binding_description = Vertex::get_binding_description();
-        let attribute_descriptions = Vertex::get_attribute_descriptions();
-        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo {
-            s_type: vk::StructureType::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            vertex_binding_description_count: 1,
-            p_vertex_binding_descriptions: &binding_description,
-            vertex_attribute_description_count: attribute_descriptions.len() as u32,
-            p_vertex_attribute_descriptions: attribute_descriptions.as_ptr(),
-            ..Default::default()
-        };
         let shader_module = self.create_shader_module(
             self.read_file(std::path::Path::new("src/vulkan/shaders/shader.spv")),
         );
@@ -693,10 +688,14 @@ impl Vulkan {
             p_dynamic_states: dynamic_states.as_ptr(),
             ..Default::default()
         };
+        let binding_description = Vertex::get_binding_description();
+        let attribute_descriptions = Vertex::get_attribute_descriptions();
         let vertex_input_info = vk::PipelineVertexInputStateCreateInfo {
             s_type: vk::StructureType::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            vertex_binding_description_count: 0,
-            vertex_attribute_description_count: 0,
+            vertex_binding_description_count: 1,
+            p_vertex_binding_descriptions: &binding_description,
+            vertex_attribute_description_count: attribute_descriptions.len() as u32,
+            p_vertex_attribute_descriptions: attribute_descriptions.as_ptr(),
             ..Default::default()
         };
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo {
@@ -977,6 +976,12 @@ impl Vulkan {
                     extent: self.swap_chain_extent.unwrap(),
                 }],
             );
+            self.device.as_ref().unwrap().cmd_bind_vertex_buffers(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                0,
+                [self.vertex_buffer.unwrap()].as_ref(),
+                &[0],
+            );
             self.device.as_ref().unwrap().cmd_draw(
                 self.command_buffers.as_ref().unwrap()[self.current_frame],
                 3,
@@ -1209,6 +1214,101 @@ impl Vulkan {
         self.create_image_views();
     }
 
+    fn find_memory_type(&self, type_filter: u32, properties: vk::MemoryPropertyFlags) -> u32 {
+        let mem_properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_memory_properties(self.physical_device.unwrap())
+        };
+        for (i, memory_type) in mem_properties.memory_types.iter().enumerate() {
+            if (type_filter & (1 << i)) != 0 && memory_type.property_flags.contains(properties) {
+                return i as u32;
+            }
+        }
+        panic!("Failed to find suitable memory type!")
+    }
+
+    fn create_vertex_buffer(&mut self) {
+        let buffer_info = vk::BufferCreateInfo {
+            size: (std::mem::size_of::<Vertex>() * VERTICES.len()) as u64,
+            usage: vk::BufferUsageFlags::VERTEX_BUFFER,
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        };
+        let vertex_buffer = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_buffer(&buffer_info, None)
+                .expect("Failed to create vertex buffer")
+        };
+        self.vertex_buffer = Some(vertex_buffer);
+
+        let mem_requirements = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .get_buffer_memory_requirements(self.vertex_buffer.unwrap())
+        };
+
+        let memory_allocate_info = vk::MemoryAllocateInfo {
+            allocation_size: mem_requirements.size,
+            memory_type_index: self.find_memory_type(
+                mem_requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            ..Default::default()
+        };
+
+        let vertex_buffer_memory = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .allocate_memory(&memory_allocate_info, None)
+                .expect("Failed to allocate vertex buffer memory")
+        };
+        self.vertex_buffer_memory = Some(vertex_buffer_memory);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_buffer_memory(
+                    self.vertex_buffer.unwrap(),
+                    self.vertex_buffer_memory.unwrap(),
+                    0,
+                )
+                .expect("Failed to bind buffer memory");
+        }
+
+        let data = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .map_memory(
+                    self.vertex_buffer_memory.unwrap(),
+                    0,
+                    buffer_info.size,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("Failed to map vertex buffer memory") as *mut Vertex
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                VERTICES.as_ptr(),
+                data,
+                buffer_info.size as usize / std::mem::size_of::<Vertex>(),
+            );
+        }
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .unmap_memory(self.vertex_buffer_memory.unwrap())
+        };
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -1255,6 +1355,22 @@ impl Drop for Vulkan {
                         .unwrap()
                         .destroy_semaphore(present_complete_semaphore, None);
                 }
+            }
+        }
+        if let Some(vertex_buffer_memory) = self.vertex_buffer_memory.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .free_memory(vertex_buffer_memory, None);
+            }
+        }
+        if let Some(vertex_buffer) = self.vertex_buffer.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_buffer(vertex_buffer, None);
             }
         }
         if let Some(command_pool) = self.command_pool.take() {
