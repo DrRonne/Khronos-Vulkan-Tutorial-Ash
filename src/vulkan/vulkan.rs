@@ -1229,56 +1229,131 @@ impl Vulkan {
         panic!("Failed to find suitable memory type!")
     }
 
-    fn create_vertex_buffer(&mut self) {
+    fn create_buffer(
+        &mut self,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+        memory_properties: vk::MemoryPropertyFlags,
+    ) -> (vk::Buffer, vk::DeviceMemory) {
         let buffer_info = vk::BufferCreateInfo {
-            size: (std::mem::size_of::<Vertex>() * VERTICES.len()) as u64,
-            usage: vk::BufferUsageFlags::VERTEX_BUFFER,
+            size,
+            usage,
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             ..Default::default()
         };
-        let vertex_buffer = unsafe {
+        let buffer = unsafe {
             self.device
                 .as_ref()
                 .unwrap()
                 .create_buffer(&buffer_info, None)
-                .expect("Failed to create vertex buffer")
+                .expect("Failed to create buffer")
         };
-        self.vertex_buffer = Some(vertex_buffer);
-
         let mem_requirements = unsafe {
             self.device
                 .as_ref()
                 .unwrap()
-                .get_buffer_memory_requirements(self.vertex_buffer.unwrap())
+                .get_buffer_memory_requirements(buffer)
         };
-
         let memory_allocate_info = vk::MemoryAllocateInfo {
             allocation_size: mem_requirements.size,
-            memory_type_index: self.find_memory_type(
-                mem_requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ),
+            memory_type_index: self
+                .find_memory_type(mem_requirements.memory_type_bits, memory_properties),
             ..Default::default()
         };
-
-        let vertex_buffer_memory = unsafe {
+        let buffer_memory = unsafe {
             self.device
                 .as_ref()
                 .unwrap()
                 .allocate_memory(&memory_allocate_info, None)
-                .expect("Failed to allocate vertex buffer memory")
+                .expect("Failed to allocate buffer memory")
         };
-        self.vertex_buffer_memory = Some(vertex_buffer_memory);
+        (buffer, buffer_memory)
+    }
+
+    fn copy_buffer(&self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, size: vk::DeviceSize) {
+        let alloc_info = vk::CommandBufferAllocateInfo {
+            s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
+            command_pool: self.command_pool.unwrap(),
+            level: vk::CommandBufferLevel::PRIMARY,
+            command_buffer_count: 1,
+            ..Default::default()
+        };
+        let command_buffer = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .allocate_command_buffers(&alloc_info)
+                .expect("Failed to allocate command buffer")[0]
+        };
+        let begin_info = vk::CommandBufferBeginInfo {
+            s_type: vk::StructureType::COMMAND_BUFFER_BEGIN_INFO,
+            flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+            ..Default::default()
+        };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .begin_command_buffer(command_buffer, &begin_info)
+                .expect("Failed to begin command buffer");
+            let copy_region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size,
+            };
+            self.device.as_ref().unwrap().cmd_copy_buffer(
+                command_buffer,
+                src_buffer,
+                dst_buffer,
+                &[copy_region],
+            );
+            self.device
+                .as_ref()
+                .unwrap()
+                .end_command_buffer(command_buffer)
+                .expect("Failed to end command buffer");
+
+            let submit_info = vk::SubmitInfo {
+                s_type: vk::StructureType::SUBMIT_INFO,
+                command_buffer_count: 1,
+                p_command_buffers: &command_buffer,
+                ..Default::default()
+            };
+            self.device
+                .as_ref()
+                .unwrap()
+                .queue_submit(
+                    self.graphics_queue.unwrap(),
+                    &[submit_info],
+                    vk::Fence::null(),
+                )
+                .expect("Failed to submit copy command buffer");
+            self.device
+                .as_ref()
+                .unwrap()
+                .queue_wait_idle(self.graphics_queue.unwrap())
+                .expect("Failed to wait queue idle");
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_command_buffers(self.command_pool.unwrap(), &[command_buffer]);
+        }
+    }
+
+    fn create_vertex_buffer(&mut self) {
+        let buffer_size = (std::mem::size_of::<Vertex>() * VERTICES.len()) as u64;
+
+        let (staging_buffer, staging_buffer_memory) = self.create_buffer(
+            buffer_size,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
 
         unsafe {
             self.device
                 .as_ref()
                 .unwrap()
-                .bind_buffer_memory(
-                    self.vertex_buffer.unwrap(),
-                    self.vertex_buffer_memory.unwrap(),
-                    0,
-                )
+                .bind_buffer_memory(staging_buffer, staging_buffer_memory, 0)
                 .expect("Failed to bind buffer memory");
         }
 
@@ -1287,26 +1362,52 @@ impl Vulkan {
                 .as_ref()
                 .unwrap()
                 .map_memory(
-                    self.vertex_buffer_memory.unwrap(),
+                    staging_buffer_memory,
                     0,
-                    buffer_info.size,
+                    buffer_size,
                     vk::MemoryMapFlags::empty(),
                 )
                 .expect("Failed to map vertex buffer memory") as *mut Vertex
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                VERTICES.as_ptr(),
-                data,
-                buffer_info.size as usize / std::mem::size_of::<Vertex>(),
-            );
+            std::ptr::copy_nonoverlapping(VERTICES.as_ptr(), data, VERTICES.len() as usize);
         }
         unsafe {
             self.device
                 .as_ref()
                 .unwrap()
-                .unmap_memory(self.vertex_buffer_memory.unwrap())
+                .unmap_memory(staging_buffer_memory)
         };
+
+        let (vertex_buffer, vertex_buffer_memory) = self.create_buffer(
+            buffer_size,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        self.vertex_buffer = Some(vertex_buffer);
+        self.vertex_buffer_memory = Some(vertex_buffer_memory);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_buffer_memory(vertex_buffer, vertex_buffer_memory, 0)
+                .expect("Failed to bind buffer memory");
+        }
+
+        self.copy_buffer(staging_buffer, vertex_buffer, buffer_size);
+
+        // Clean up staging buffer
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_memory(staging_buffer_memory, None);
+            self.device
+                .as_ref()
+                .unwrap()
+                .destroy_buffer(staging_buffer, None);
+        }
     }
 
     fn main_loop(&mut self) {
