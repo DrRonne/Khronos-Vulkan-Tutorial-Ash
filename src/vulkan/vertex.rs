@@ -2,20 +2,26 @@ use ash::vk;
 use glm::{Vector2, Vector3, vec2, vec3};
 use memoffset::offset_of;
 
-pub const VERTICES: [Vertex; 3] = [
+pub const VERTICES: [Vertex; 4] = [
     Vertex {
-        pos: vec2(0.0, -0.5),
+        pos: vec2(-0.5, -0.5),
         color: vec3(1.0, 0.0, 0.0),
     },
     Vertex {
-        pos: vec2(0.5, 0.5),
+        pos: vec2(0.5, -0.5),
         color: vec3(0.0, 1.0, 0.0),
     },
     Vertex {
-        pos: vec2(-0.5, 0.5),
+        pos: vec2(0.5, 0.5),
         color: vec3(0.0, 0.0, 1.0),
     },
+    Vertex {
+        pos: vec2(-0.5, 0.5),
+        color: vec3(1.0, 0.0, 0.0),
+    },
 ];
+
+pub const INDICES: [u32; 6] = [0, 1, 2, 2, 3, 0];
 
 pub struct Vertex {
     pos: Vector2<f32>,

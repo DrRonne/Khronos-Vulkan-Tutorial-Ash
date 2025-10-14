@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::vulkan::vertex::{VERTICES, Vertex};
+use crate::vulkan::vertex::{INDICES, VERTICES, Vertex};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
@@ -53,6 +53,8 @@ pub struct Vulkan {
     framebuffer_resized: Arc<AtomicBool>,
     vertex_buffer: Option<vk::Buffer>,
     vertex_buffer_memory: Option<vk::DeviceMemory>,
+    index_buffer: Option<vk::Buffer>,
+    index_buffer_memory: Option<vk::DeviceMemory>,
 }
 
 impl Vulkan {
@@ -86,6 +88,8 @@ impl Vulkan {
             framebuffer_resized: Arc::new(AtomicBool::new(false)),
             vertex_buffer: None,
             vertex_buffer_memory: None,
+            index_buffer: None,
+            index_buffer_memory: None,
         }
     }
 
@@ -130,6 +134,7 @@ impl Vulkan {
         self.create_graphics_pipeline();
         self.create_command_pool();
         self.create_vertex_buffer();
+        self.create_index_buffer();
         self.create_command_buffers();
         self.create_sync_objects();
     }
@@ -982,10 +987,17 @@ impl Vulkan {
                 [self.vertex_buffer.unwrap()].as_ref(),
                 &[0],
             );
-            self.device.as_ref().unwrap().cmd_draw(
+            self.device.as_ref().unwrap().cmd_bind_index_buffer(
                 self.command_buffers.as_ref().unwrap()[self.current_frame],
-                3,
+                self.index_buffer.unwrap(),
+                0,
+                vk::IndexType::UINT32,
+            );
+            self.device.as_ref().unwrap().cmd_draw_indexed(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                INDICES.len() as u32,
                 1,
+                0,
                 0,
                 0,
             );
@@ -1410,6 +1422,76 @@ impl Vulkan {
         }
     }
 
+    fn create_index_buffer(&mut self) {
+        let buffer_size = (std::mem::size_of::<u32>() * INDICES.len()) as u64;
+
+        let (staging_buffer, staging_buffer_memory) = self.create_buffer(
+            buffer_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_buffer_memory(staging_buffer, staging_buffer_memory, 0)
+                .expect("Failed to bind buffer memory");
+        }
+
+        let data = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .map_memory(
+                    staging_buffer_memory,
+                    0,
+                    buffer_size,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("Failed to map vertex buffer memory") as *mut u32
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(INDICES.as_ptr(), data, INDICES.len() as usize);
+        }
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .unmap_memory(staging_buffer_memory)
+        };
+
+        let (index_buffer, index_buffer_memory) = self.create_buffer(
+            buffer_size,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        self.index_buffer = Some(index_buffer);
+        self.index_buffer_memory = Some(index_buffer_memory);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_buffer_memory(index_buffer, index_buffer_memory, 0)
+                .expect("Failed to bind buffer memory");
+        }
+
+        self.copy_buffer(staging_buffer, index_buffer, buffer_size);
+
+        // Clean up staging buffer
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_memory(staging_buffer_memory, None);
+            self.device
+                .as_ref()
+                .unwrap()
+                .destroy_buffer(staging_buffer, None);
+        }
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -1456,6 +1538,22 @@ impl Drop for Vulkan {
                         .unwrap()
                         .destroy_semaphore(present_complete_semaphore, None);
                 }
+            }
+        }
+        if let Some(index_buffer_memory) = self.index_buffer_memory.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .free_memory(index_buffer_memory, None);
+            }
+        }
+        if let Some(index_buffer) = self.index_buffer.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_buffer(index_buffer, None);
             }
         }
         if let Some(vertex_buffer_memory) = self.vertex_buffer_memory.take() {
