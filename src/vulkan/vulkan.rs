@@ -3,7 +3,6 @@ use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
 use glm;
 use num_traits::identities::One;
 use std::{
-    char::MAX,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -66,6 +65,8 @@ pub struct Vulkan {
     uniform_buffers: Option<Vec<vk::Buffer>>,
     uniform_buffers_memory: Option<Vec<vk::DeviceMemory>>,
     instant: Instant,
+    descriptor_pool: Option<vk::DescriptorPool>,
+    descriptor_sets: Option<Vec<vk::DescriptorSet>>,
 }
 
 impl Vulkan {
@@ -105,6 +106,8 @@ impl Vulkan {
             uniform_buffers: None,
             uniform_buffers_memory: None,
             instant: Instant::now(),
+            descriptor_pool: None,
+            descriptor_sets: None,
         }
     }
 
@@ -152,6 +155,8 @@ impl Vulkan {
         self.create_vertex_buffer();
         self.create_index_buffer();
         self.create_uniform_buffers();
+        self.create_descriptor_pool();
+        self.create_descriptor_sets();
         self.create_command_buffers();
         self.create_sync_objects();
     }
@@ -739,7 +744,7 @@ impl Vulkan {
             polygon_mode: vk::PolygonMode::FILL,
             line_width: 1.0,
             cull_mode: vk::CullModeFlags::BACK,
-            front_face: vk::FrontFace::CLOCKWISE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
             depth_bias_enable: vk::FALSE,
             ..Default::default()
         };
@@ -1010,6 +1015,14 @@ impl Vulkan {
                 self.index_buffer.unwrap(),
                 0,
                 vk::IndexType::UINT32,
+            );
+            self.device.as_ref().unwrap().cmd_bind_descriptor_sets(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout.unwrap(),
+                0,
+                &[self.descriptor_sets.as_ref().unwrap()[self.current_frame]],
+                &[],
             );
             self.device.as_ref().unwrap().cmd_draw_indexed(
                 self.command_buffers.as_ref().unwrap()[self.current_frame],
@@ -1543,6 +1556,13 @@ impl Vulkan {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             );
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .bind_buffer_memory(uniform_buffer, uniform_buffer_memory, 0)
+                    .expect("Failed to bind uniform buffer memory");
+            }
             self.uniform_buffers.as_mut().unwrap().push(uniform_buffer);
             self.uniform_buffers_memory
                 .as_mut()
@@ -1597,6 +1617,66 @@ impl Vulkan {
         }
     }
 
+    fn create_descriptor_pool(&mut self) {
+        let pool_size = vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::UNIFORM_BUFFER,
+            descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
+        };
+        let pool_info = vk::DescriptorPoolCreateInfo {
+            pool_size_count: 1,
+            p_pool_sizes: &pool_size,
+            max_sets: MAX_FRAMES_IN_FLIGHT as u32,
+            ..Default::default()
+        };
+        self.descriptor_pool = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_descriptor_pool(&pool_info, None)
+                .expect("Failed to create descriptor pool")
+        });
+    }
+
+    fn create_descriptor_sets(&mut self) {
+        let layouts = vec![self.descriptor_set_layout.unwrap(); MAX_FRAMES_IN_FLIGHT];
+        let alloc_info = vk::DescriptorSetAllocateInfo {
+            descriptor_pool: self.descriptor_pool.unwrap(),
+            descriptor_set_count: MAX_FRAMES_IN_FLIGHT as u32,
+            p_set_layouts: layouts.as_ptr(),
+            ..Default::default()
+        };
+        self.descriptor_sets = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .allocate_descriptor_sets(&alloc_info)
+                .expect("Failed to allocate descriptor sets")
+        });
+
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let buffer_info = vk::DescriptorBufferInfo {
+                buffer: self.uniform_buffers.as_ref().unwrap()[i],
+                offset: 0,
+                range: std::mem::size_of::<UniformBufferObject>() as u64,
+            };
+            let descriptor_write = vk::WriteDescriptorSet {
+                dst_set: self.descriptor_sets.as_ref().unwrap()[i],
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+                p_buffer_info: &buffer_info,
+                ..Default::default()
+            };
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .update_descriptor_sets(&[descriptor_write], &[]);
+            }
+        }
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -1643,6 +1723,14 @@ impl Drop for Vulkan {
                         .unwrap()
                         .destroy_semaphore(present_complete_semaphore, None);
                 }
+            }
+        }
+        if let Some(descriptor_pool) = self.descriptor_pool.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_descriptor_pool(descriptor_pool, None);
             }
         }
         if let Some(uniform_buffers_memory) = self.uniform_buffers_memory.take() {
