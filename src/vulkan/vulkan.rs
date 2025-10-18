@@ -1,10 +1,17 @@
 use ash::{Device, Entry, Instance, khr::surface, vk, vk::Handle};
 use glfw::{Glfw, PWindow, WindowHint, fail_on_errors};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use glm;
+use num_traits::identities::One;
+use std::{
+    char::MAX,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
+use crate::vulkan::uniform_buffer_object::UniformBufferObject;
 use crate::vulkan::vertex::{INDICES, VERTICES, Vertex};
 
 const WIDTH: u32 = 800;
@@ -41,6 +48,7 @@ pub struct Vulkan {
     swap_chain_image_format: Option<vk::Format>,
     swap_chain_extent: Option<vk::Extent2D>,
     swap_chain_image_views: Option<Vec<vk::ImageView>>,
+    descriptor_set_layout: Option<vk::DescriptorSetLayout>,
     pipeline_layout: Option<vk::PipelineLayout>,
     graphics_pipeline: Option<vk::Pipeline>,
     command_pool: Option<vk::CommandPool>,
@@ -55,6 +63,9 @@ pub struct Vulkan {
     vertex_buffer_memory: Option<vk::DeviceMemory>,
     index_buffer: Option<vk::Buffer>,
     index_buffer_memory: Option<vk::DeviceMemory>,
+    uniform_buffers: Option<Vec<vk::Buffer>>,
+    uniform_buffers_memory: Option<Vec<vk::DeviceMemory>>,
+    instant: Instant,
 }
 
 impl Vulkan {
@@ -76,6 +87,7 @@ impl Vulkan {
             swap_chain_image_format: None,
             swap_chain_extent: None,
             swap_chain_image_views: None,
+            descriptor_set_layout: None,
             pipeline_layout: None,
             graphics_pipeline: None,
             command_pool: None,
@@ -90,6 +102,9 @@ impl Vulkan {
             vertex_buffer_memory: None,
             index_buffer: None,
             index_buffer_memory: None,
+            uniform_buffers: None,
+            uniform_buffers_memory: None,
+            instant: Instant::now(),
         }
     }
 
@@ -131,10 +146,12 @@ impl Vulkan {
         self.create_logical_device();
         self.create_swap_chain();
         self.create_image_views();
+        self.create_descriptor_set_layout();
         self.create_graphics_pipeline();
         self.create_command_pool();
         self.create_vertex_buffer();
         self.create_index_buffer();
+        self.create_uniform_buffers();
         self.create_command_buffers();
         self.create_sync_objects();
     }
@@ -750,7 +767,8 @@ impl Vulkan {
 
         let pipeline_layout_info = vk::PipelineLayoutCreateInfo {
             s_type: vk::StructureType::PIPELINE_LAYOUT_CREATE_INFO,
-            set_layout_count: 0,
+            set_layout_count: 1,
+            p_set_layouts: &self.descriptor_set_layout.unwrap(),
             push_constant_range_count: 0,
             ..Default::default()
         };
@@ -1108,6 +1126,7 @@ impl Vulkan {
                 )
                 .expect("Failed to acquire next image");
         }
+        self.update_uniform_buffer(self.current_frame);
 
         unsafe {
             self.device
@@ -1492,6 +1511,92 @@ impl Vulkan {
         }
     }
 
+    fn create_descriptor_set_layout(&mut self) {
+        let ubo_layout_binding = vk::DescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::VERTEX,
+            p_immutable_samplers: std::ptr::null(),
+            ..Default::default()
+        };
+        let layout_info = vk::DescriptorSetLayoutCreateInfo {
+            binding_count: 1,
+            p_bindings: &ubo_layout_binding,
+            ..Default::default()
+        };
+        self.descriptor_set_layout = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_descriptor_set_layout(&layout_info, None)
+                .expect("Failed to create descriptor set layout")
+        });
+    }
+
+    fn create_uniform_buffers(&mut self) {
+        self.uniform_buffers = Some(Vec::new());
+        self.uniform_buffers_memory = Some(Vec::new());
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let (uniform_buffer, uniform_buffer_memory) = self.create_buffer(
+                std::mem::size_of::<UniformBufferObject>() as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            );
+            self.uniform_buffers.as_mut().unwrap().push(uniform_buffer);
+            self.uniform_buffers_memory
+                .as_mut()
+                .unwrap()
+                .push(uniform_buffer_memory);
+        }
+    }
+
+    fn update_uniform_buffer(&self, current_image: usize) {
+        let time = self.instant.elapsed().as_secs_f32();
+
+        let model = glm::ext::rotate(
+            &glm::Mat4::one(),
+            time * glm::radians(90.0),
+            glm::vec3(0.0, 0.0, 1.0),
+        );
+        let view = glm::ext::look_at(
+            glm::vec3(2.0, 2.0, 2.0),
+            glm::vec3(0.0, 0.0, 0.0),
+            glm::vec3(0.0, 0.0, 1.0),
+        );
+        let mut proj = glm::ext::perspective(
+            self.swap_chain_extent.unwrap().width as f32
+                / self.swap_chain_extent.unwrap().height as f32,
+            glm::radians(45.0),
+            0.1,
+            10.0,
+        );
+        proj.c1.y *= -1.0; // Invert Y coordinate for Vulkan
+
+        let ubo = UniformBufferObject { model, view, proj };
+
+        let data = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .map_memory(
+                    self.uniform_buffers_memory.as_ref().unwrap()[current_image],
+                    0,
+                    std::mem::size_of::<UniformBufferObject>() as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("Failed to map uniform buffer memory")
+                as *mut UniformBufferObject
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(&ubo, data, 1);
+            self.device
+                .as_ref()
+                .unwrap()
+                .unmap_memory(self.uniform_buffers_memory.as_ref().unwrap()[current_image]);
+        }
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -1537,6 +1642,26 @@ impl Drop for Vulkan {
                         .as_ref()
                         .unwrap()
                         .destroy_semaphore(present_complete_semaphore, None);
+                }
+            }
+        }
+        if let Some(uniform_buffers_memory) = self.uniform_buffers_memory.take() {
+            for uniform_buffer_memory in uniform_buffers_memory {
+                unsafe {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .free_memory(uniform_buffer_memory, None);
+                }
+            }
+        }
+        if let Some(uniform_buffers) = self.uniform_buffers.take() {
+            for uniform_buffer in uniform_buffers {
+                unsafe {
+                    self.device
+                        .as_ref()
+                        .unwrap()
+                        .destroy_buffer(uniform_buffer, None);
                 }
             }
         }
@@ -1594,6 +1719,14 @@ impl Drop for Vulkan {
                     .as_ref()
                     .unwrap()
                     .destroy_pipeline_layout(pipeline_layout, None);
+            }
+        }
+        if let Some(descriptor_set_layout) = self.descriptor_set_layout.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_descriptor_set_layout(descriptor_set_layout, None);
             }
         }
         self.cleanup_swap_chain();

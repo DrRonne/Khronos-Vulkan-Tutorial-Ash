@@ -9,3 +9,4 @@ ash = { version = "0.38.0", features = ["linked"] }
 glfw = "0.60.0"
 glm = "0.3.0"
 memoffset = "0.9.1"
+num-traits = "0.2.19"

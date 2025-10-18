@@ -1077,6 +1077,7 @@ dependencies = [
  "glfw",
  "glm",
  "memoffset",
+ "num-traits",
 ]
 
 [[package]]
