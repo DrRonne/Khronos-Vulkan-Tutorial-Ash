@@ -71,6 +71,9 @@ pub struct Vulkan {
     texture_image_memory: Option<vk::DeviceMemory>,
     texture_image_view: Option<vk::ImageView>,
     texture_sampler: Option<vk::Sampler>,
+    depth_image: Option<vk::Image>,
+    depth_image_memory: Option<vk::DeviceMemory>,
+    depth_image_view: Option<vk::ImageView>,
 }
 
 impl Vulkan {
@@ -116,6 +119,9 @@ impl Vulkan {
             texture_image_memory: None,
             texture_image_view: None,
             texture_sampler: None,
+            depth_image: None,
+            depth_image_memory: None,
+            depth_image_view: None,
         }
     }
 
@@ -160,6 +166,7 @@ impl Vulkan {
         self.create_descriptor_set_layout();
         self.create_graphics_pipeline();
         self.create_command_pool();
+        self.create_depth_resources();
         self.create_texture_image();
         self.create_texture_image_view();
         self.create_texture_sampler();
@@ -648,13 +655,18 @@ impl Vulkan {
         self.swap_chain_extent = Some(swap_chain_extent);
     }
 
-    fn create_image_view(&self, image: vk::Image, format: vk::Format) -> vk::ImageView {
+    fn create_image_view(
+        &self,
+        image: vk::Image,
+        format: vk::Format,
+        aspect_flags: vk::ImageAspectFlags,
+    ) -> vk::ImageView {
         let view_info = vk::ImageViewCreateInfo {
             image: image,
             view_type: vk::ImageViewType::TYPE_2D,
             format: format,
             subresource_range: vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: aspect_flags,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
@@ -674,7 +686,11 @@ impl Vulkan {
     fn create_image_views(&mut self) {
         self.swap_chain_image_views = Some(Vec::new());
         for &image in self.swap_chain_images.as_ref().unwrap() {
-            let image_view = self.create_image_view(image, self.swap_chain_image_format.unwrap());
+            let image_view = self.create_image_view(
+                image,
+                self.swap_chain_image_format.unwrap(),
+                vk::ImageAspectFlags::COLOR,
+            );
             self.swap_chain_image_views
                 .as_mut()
                 .unwrap()
@@ -769,6 +785,15 @@ impl Vulkan {
             rasterization_samples: vk::SampleCountFlags::TYPE_1,
             ..Default::default()
         };
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo {
+            s_type: vk::StructureType::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            depth_test_enable: vk::TRUE,
+            depth_write_enable: vk::TRUE,
+            depth_compare_op: vk::CompareOp::LESS,
+            depth_bounds_test_enable: vk::FALSE,
+            stencil_test_enable: vk::FALSE,
+            ..Default::default()
+        };
         let color_blend_attachment = vk::PipelineColorBlendAttachmentState {
             color_write_mask: vk::ColorComponentFlags::R
                 | vk::ColorComponentFlags::G
@@ -800,10 +825,13 @@ impl Vulkan {
                 .expect("Failed to create pipeline layout")
         });
 
+        let depth_format = self.find_depth_format();
+
         let pipeline_rendering_create_info = vk::PipelineRenderingCreateInfo {
             s_type: vk::StructureType::PIPELINE_RENDERING_CREATE_INFO,
             color_attachment_count: 1,
             p_color_attachment_formats: &self.swap_chain_image_format.unwrap(),
+            depth_attachment_format: depth_format,
             ..Default::default()
         };
         let pipeline_create_info = vk::GraphicsPipelineCreateInfo {
@@ -816,6 +844,7 @@ impl Vulkan {
             p_viewport_state: &viewport_state,
             p_rasterization_state: &rasterizer,
             p_multisample_state: &multisampling,
+            p_depth_stencil_state: &depth_stencil,
             p_color_blend_state: &color_blending,
             p_dynamic_state: &dynamic_state_info,
             layout: self.pipeline_layout.unwrap(),
@@ -963,18 +992,67 @@ impl Vulkan {
             vk::PipelineStageFlags2::TOP_OF_PIPE,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         );
+
+        let depth_barrier = vk::ImageMemoryBarrier2 {
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: self.depth_image.unwrap(),
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_access_mask: vk::AccessFlags2::empty(),
+            dst_access_mask: vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            src_stage_mask: vk::PipelineStageFlags2::TOP_OF_PIPE,
+            dst_stage_mask: vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
+            ..Default::default()
+        };
+        let depth_dependency_info = vk::DependencyInfo {
+            s_type: vk::StructureType::DEPENDENCY_INFO,
+            dependency_flags: vk::DependencyFlags::empty(),
+            image_memory_barrier_count: 1,
+            p_image_memory_barriers: &depth_barrier,
+            ..Default::default()
+        };
+        unsafe {
+            self.device.as_ref().unwrap().cmd_pipeline_barrier2(
+                self.command_buffers.as_ref().unwrap()[self.current_frame],
+                &depth_dependency_info,
+            );
+        }
+
         let clear_color = vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: [0.0, 0.0, 0.0, 1.0],
             },
         };
-        let attachment_info = vk::RenderingAttachmentInfo {
+        let clear_depth = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 1.0,
+                stencil: 0,
+            },
+        };
+        let color_attachment_info = vk::RenderingAttachmentInfo {
             s_type: vk::StructureType::RENDERING_ATTACHMENT_INFO,
             image_view: self.swap_chain_image_views.as_ref().unwrap()[image_index as usize],
             image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             load_op: vk::AttachmentLoadOp::CLEAR,
             store_op: vk::AttachmentStoreOp::STORE,
             clear_value: clear_color,
+            ..Default::default()
+        };
+        let depth_attachment_info = vk::RenderingAttachmentInfo {
+            image_view: self.depth_image_view.unwrap(),
+            image_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            load_op: vk::AttachmentLoadOp::CLEAR,
+            store_op: vk::AttachmentStoreOp::DONT_CARE,
+            clear_value: clear_depth,
             ..Default::default()
         };
         let rendering_info = vk::RenderingInfo {
@@ -985,7 +1063,8 @@ impl Vulkan {
             },
             layer_count: 1,
             color_attachment_count: 1,
-            p_color_attachments: &attachment_info,
+            p_color_attachments: &color_attachment_info,
+            p_depth_attachment: &depth_attachment_info,
             ..Default::default()
         };
 
@@ -1233,6 +1312,30 @@ impl Vulkan {
     }
 
     fn cleanup_swap_chain(&mut self) {
+        if let Some(depth_image_view) = self.depth_image_view.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image_view(depth_image_view, None);
+            }
+        }
+        if let Some(depth_image_memory) = self.depth_image_memory.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .free_memory(depth_image_memory, None);
+            }
+        }
+        if let Some(depth_image) = self.depth_image.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image(depth_image, None);
+            }
+        }
         if let Some(image_views) = self.swap_chain_image_views.take() {
             for image_view in image_views {
                 unsafe {
@@ -1271,6 +1374,7 @@ impl Vulkan {
 
         self.create_swap_chain();
         self.create_image_views();
+        self.create_depth_resources();
     }
 
     fn find_memory_type(&self, type_filter: u32, properties: vk::MemoryPropertyFlags) -> u32 {
@@ -1740,7 +1844,6 @@ impl Vulkan {
                 .create_image(&image_info, None)
                 .expect("Failed to create texture image")
         };
-        self.texture_image = Some(texture_image);
 
         let mem_reqs = unsafe {
             self.device
@@ -1760,7 +1863,6 @@ impl Vulkan {
                 .allocate_memory(&mem_alloc, None)
                 .expect("Failed to allocate texture image memory")
         };
-        self.texture_image_memory = Some(texture_image_memory);
 
         unsafe {
             self.device
@@ -1875,6 +1977,16 @@ impl Vulkan {
         let source_stage;
         let destination_stage;
 
+        if new_layout == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+            barrier.subresource_range.aspect_mask = vk::ImageAspectFlags::DEPTH;
+
+            if self.has_stencil_component(self.find_depth_format()) {
+                barrier.subresource_range.aspect_mask |= vk::ImageAspectFlags::STENCIL;
+            }
+        } else {
+            barrier.subresource_range.aspect_mask = vk::ImageAspectFlags::COLOR;
+        }
+
         if old_layout == vk::ImageLayout::UNDEFINED
             && new_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL
         {
@@ -1889,6 +2001,14 @@ impl Vulkan {
             barrier.dst_access_mask = vk::AccessFlags::SHADER_READ;
             source_stage = vk::PipelineStageFlags::TRANSFER;
             destination_stage = vk::PipelineStageFlags::FRAGMENT_SHADER;
+        } else if old_layout == vk::ImageLayout::UNDEFINED
+            && new_layout == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        {
+            barrier.src_access_mask = vk::AccessFlags::empty();
+            barrier.dst_access_mask = vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            source_stage = vk::PipelineStageFlags::TOP_OF_PIPE;
+            destination_stage = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS;
         } else {
             panic!("Unsupported layout transition!")
         }
@@ -1955,8 +2075,11 @@ impl Vulkan {
     }
 
     fn create_texture_image_view(&mut self) {
-        self.texture_image_view =
-            Some(self.create_image_view(self.texture_image.unwrap(), vk::Format::R8G8B8A8_SRGB));
+        self.texture_image_view = Some(self.create_image_view(
+            self.texture_image.unwrap(),
+            vk::Format::R8G8B8A8_SRGB,
+            vk::ImageAspectFlags::COLOR,
+        ));
     }
 
     fn create_texture_sampler(&mut self) {
@@ -1992,6 +2115,63 @@ impl Vulkan {
                 .create_sampler(&sampler_info, None)
                 .expect("Failed to create texture sampler")
         });
+    }
+
+    fn find_supported_format(
+        &self,
+        candidates: &[vk::Format],
+        tiling: vk::ImageTiling,
+        features: vk::FormatFeatureFlags,
+    ) -> vk::Format {
+        for &format in candidates {
+            let props = unsafe {
+                self.instance
+                    .as_ref()
+                    .unwrap()
+                    .get_physical_device_format_properties(self.physical_device.unwrap(), format)
+            };
+            if tiling == vk::ImageTiling::LINEAR && props.linear_tiling_features.contains(features)
+            {
+                return format;
+            } else if tiling == vk::ImageTiling::OPTIMAL
+                && props.optimal_tiling_features.contains(features)
+            {
+                return format;
+            }
+        }
+        panic!("Failed to find supported format!")
+    }
+
+    fn find_depth_format(&self) -> vk::Format {
+        self.find_supported_format(
+            &[
+                vk::Format::D32_SFLOAT,
+                vk::Format::D32_SFLOAT_S8_UINT,
+                vk::Format::D24_UNORM_S8_UINT,
+            ],
+            vk::ImageTiling::OPTIMAL,
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+        )
+    }
+
+    fn has_stencil_component(&self, format: vk::Format) -> bool {
+        format == vk::Format::D32_SFLOAT_S8_UINT || format == vk::Format::D24_UNORM_S8_UINT
+    }
+
+    fn create_depth_resources(&mut self) {
+        let format = self.find_depth_format();
+        let (depth_image, depth_image_memory) = self.create_image(
+            self.swap_chain_extent.unwrap().width,
+            self.swap_chain_extent.unwrap().height,
+            format,
+            vk::ImageTiling::OPTIMAL,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        self.depth_image = Some(depth_image);
+        self.depth_image_memory = Some(depth_image_memory);
+        self.depth_image_view =
+            Some(self.create_image_view(depth_image, format, vk::ImageAspectFlags::DEPTH));
     }
 
     fn main_loop(&mut self) {
