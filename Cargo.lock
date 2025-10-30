@@ -1076,6 +1076,7 @@ dependencies = [
  "ash",
  "glfw",
  "glm",
+ "image",
  "memoffset",
  "num-traits",
 ]

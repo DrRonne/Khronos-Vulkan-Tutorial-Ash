@@ -67,6 +67,8 @@ pub struct Vulkan {
     instant: Instant,
     descriptor_pool: Option<vk::DescriptorPool>,
     descriptor_sets: Option<Vec<vk::DescriptorSet>>,
+    texture_image: Option<vk::Image>,
+    texture_image_memory: Option<vk::DeviceMemory>,
 }
 
 impl Vulkan {
@@ -108,6 +110,8 @@ impl Vulkan {
             instant: Instant::now(),
             descriptor_pool: None,
             descriptor_sets: None,
+            texture_image: None,
+            texture_image_memory: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl Vulkan {
         self.create_descriptor_set_layout();
         self.create_graphics_pipeline();
         self.create_command_pool();
+        self.create_texture_image();
         self.create_vertex_buffer();
         self.create_index_buffer();
         self.create_uniform_buffers();
@@ -1311,12 +1316,18 @@ impl Vulkan {
                 .allocate_memory(&memory_allocate_info, None)
                 .expect("Failed to allocate buffer memory")
         };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_buffer_memory(buffer, buffer_memory, 0)
+                .expect("Failed to bind buffer memory");
+        }
         (buffer, buffer_memory)
     }
 
-    fn copy_buffer(&self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, size: vk::DeviceSize) {
+    fn begin_single_time_commands(&self) -> vk::CommandBuffer {
         let alloc_info = vk::CommandBufferAllocateInfo {
-            s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
             command_pool: self.command_pool.unwrap(),
             level: vk::CommandBufferLevel::PRIMARY,
             command_buffer_count: 1,
@@ -1340,29 +1351,25 @@ impl Vulkan {
                 .unwrap()
                 .begin_command_buffer(command_buffer, &begin_info)
                 .expect("Failed to begin command buffer");
-            let copy_region = vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size,
-            };
-            self.device.as_ref().unwrap().cmd_copy_buffer(
-                command_buffer,
-                src_buffer,
-                dst_buffer,
-                &[copy_region],
-            );
+        }
+        command_buffer
+    }
+
+    fn end_single_time_commands(&self, command_buffer: vk::CommandBuffer) {
+        unsafe {
             self.device
                 .as_ref()
                 .unwrap()
                 .end_command_buffer(command_buffer)
                 .expect("Failed to end command buffer");
-
-            let submit_info = vk::SubmitInfo {
-                s_type: vk::StructureType::SUBMIT_INFO,
-                command_buffer_count: 1,
-                p_command_buffers: &command_buffer,
-                ..Default::default()
-            };
+        }
+        let submit_info = vk::SubmitInfo {
+            s_type: vk::StructureType::SUBMIT_INFO,
+            command_buffer_count: 1,
+            p_command_buffers: &command_buffer,
+            ..Default::default()
+        };
+        unsafe {
             self.device
                 .as_ref()
                 .unwrap()
@@ -1377,6 +1384,26 @@ impl Vulkan {
                 .unwrap()
                 .queue_wait_idle(self.graphics_queue.unwrap())
                 .expect("Failed to wait queue idle");
+        }
+    }
+
+    fn copy_buffer(&self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, size: vk::DeviceSize) {
+        let command_buffer = self.begin_single_time_commands();
+        unsafe {
+            let copy_region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size,
+            };
+            self.device.as_ref().unwrap().cmd_copy_buffer(
+                command_buffer,
+                src_buffer,
+                dst_buffer,
+                &[copy_region],
+            );
+        }
+        self.end_single_time_commands(command_buffer);
+        unsafe {
             self.device
                 .as_ref()
                 .unwrap()
@@ -1392,14 +1419,6 @@ impl Vulkan {
             vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         );
-
-        unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .bind_buffer_memory(staging_buffer, staging_buffer_memory, 0)
-                .expect("Failed to bind buffer memory");
-        }
 
         let data = unsafe {
             self.device
@@ -1431,14 +1450,6 @@ impl Vulkan {
         self.vertex_buffer = Some(vertex_buffer);
         self.vertex_buffer_memory = Some(vertex_buffer_memory);
 
-        unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .bind_buffer_memory(vertex_buffer, vertex_buffer_memory, 0)
-                .expect("Failed to bind buffer memory");
-        }
-
         self.copy_buffer(staging_buffer, vertex_buffer, buffer_size);
 
         // Clean up staging buffer
@@ -1462,14 +1473,6 @@ impl Vulkan {
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         );
-
-        unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .bind_buffer_memory(staging_buffer, staging_buffer_memory, 0)
-                .expect("Failed to bind buffer memory");
-        }
 
         let data = unsafe {
             self.device
@@ -1500,14 +1503,6 @@ impl Vulkan {
         );
         self.index_buffer = Some(index_buffer);
         self.index_buffer_memory = Some(index_buffer_memory);
-
-        unsafe {
-            self.device
-                .as_ref()
-                .unwrap()
-                .bind_buffer_memory(index_buffer, index_buffer_memory, 0)
-                .expect("Failed to bind buffer memory");
-        }
 
         self.copy_buffer(staging_buffer, index_buffer, buffer_size);
 
@@ -1556,13 +1551,6 @@ impl Vulkan {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             );
-            unsafe {
-                self.device
-                    .as_ref()
-                    .unwrap()
-                    .bind_buffer_memory(uniform_buffer, uniform_buffer_memory, 0)
-                    .expect("Failed to bind uniform buffer memory");
-            }
             self.uniform_buffers.as_mut().unwrap().push(uniform_buffer);
             self.uniform_buffers_memory
                 .as_mut()
@@ -1677,6 +1665,255 @@ impl Vulkan {
         }
     }
 
+    fn create_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        tiling: vk::ImageTiling,
+        usage: vk::ImageUsageFlags,
+        properties: vk::MemoryPropertyFlags,
+    ) -> (vk::Image, vk::DeviceMemory) {
+        let image_info = vk::ImageCreateInfo {
+            s_type: vk::StructureType::IMAGE_CREATE_INFO,
+            image_type: vk::ImageType::TYPE_2D,
+            format,
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling,
+            usage,
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            initial_layout: vk::ImageLayout::UNDEFINED,
+            ..Default::default()
+        };
+
+        let texture_image = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_image(&image_info, None)
+                .expect("Failed to create texture image")
+        };
+        self.texture_image = Some(texture_image);
+
+        let mem_reqs = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .get_image_memory_requirements(texture_image)
+        };
+        let mem_alloc = vk::MemoryAllocateInfo {
+            allocation_size: mem_reqs.size,
+            memory_type_index: self.find_memory_type(mem_reqs.memory_type_bits, properties),
+            ..Default::default()
+        };
+        let texture_image_memory = unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .allocate_memory(&mem_alloc, None)
+                .expect("Failed to allocate texture image memory")
+        };
+        self.texture_image_memory = Some(texture_image_memory);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .bind_image_memory(texture_image, texture_image_memory, 0)
+                .expect("Failed to bind texture image memory");
+        }
+
+        (texture_image, texture_image_memory)
+    }
+
+    fn create_texture_image(&mut self) {
+        let tex_data = image::open("src/vulkan/textures/texture.jpg")
+            .unwrap()
+            .to_rgba8()
+            .into_raw();
+        let tex_width = 512;
+        let tex_height = 512;
+        let tex_channels = 4;
+
+        let (staging_buffer, staging_buffer_memory) = self.create_buffer(
+            (tex_width * tex_height * tex_channels) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        unsafe {
+            let data = self
+                .device
+                .as_ref()
+                .unwrap()
+                .map_memory(
+                    staging_buffer_memory,
+                    0,
+                    (tex_width * tex_height * tex_channels) as u64,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .expect("Failed to map texture memory") as *mut u8;
+            std::ptr::copy_nonoverlapping(
+                tex_data.as_ptr(),
+                data,
+                (tex_width * tex_height * tex_channels) as usize,
+            );
+            self.device
+                .as_ref()
+                .unwrap()
+                .unmap_memory(staging_buffer_memory);
+        }
+
+        let (texture_image, texture_image_memory) = self.create_image(
+            tex_width,
+            tex_height,
+            vk::Format::R8G8B8A8_SRGB,
+            vk::ImageTiling::OPTIMAL,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        self.texture_image = Some(texture_image);
+        self.texture_image_memory = Some(texture_image_memory);
+
+        self.transition_image_texture_layout(
+            texture_image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+        self.copy_buffer_to_image(staging_buffer, texture_image, tex_width, tex_height);
+        self.transition_image_texture_layout(
+            texture_image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+
+        // Clean up staging buffer
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_memory(staging_buffer_memory, None);
+            self.device
+                .as_ref()
+                .unwrap()
+                .destroy_buffer(staging_buffer, None);
+        }
+    }
+
+    fn transition_image_texture_layout(
+        &self,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+    ) {
+        let command_buffer = self.begin_single_time_commands();
+
+        let mut barrier = vk::ImageMemoryBarrier {
+            old_layout,
+            new_layout,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_access_mask: vk::AccessFlags::empty(),
+            dst_access_mask: vk::AccessFlags::empty(),
+            ..Default::default()
+        };
+
+        let source_stage;
+        let destination_stage;
+
+        if old_layout == vk::ImageLayout::UNDEFINED
+            && new_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        {
+            barrier.src_access_mask = vk::AccessFlags::empty();
+            barrier.dst_access_mask = vk::AccessFlags::TRANSFER_WRITE;
+            source_stage = vk::PipelineStageFlags::TOP_OF_PIPE;
+            destination_stage = vk::PipelineStageFlags::TRANSFER;
+        } else if old_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            && new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        {
+            barrier.src_access_mask = vk::AccessFlags::TRANSFER_WRITE;
+            barrier.dst_access_mask = vk::AccessFlags::SHADER_READ;
+            source_stage = vk::PipelineStageFlags::TRANSFER;
+            destination_stage = vk::PipelineStageFlags::FRAGMENT_SHADER;
+        } else {
+            panic!("Unsupported layout transition!")
+        }
+
+        unsafe {
+            self.device.as_ref().unwrap().cmd_pipeline_barrier(
+                command_buffer,
+                source_stage,
+                destination_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+
+        self.end_single_time_commands(command_buffer);
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_command_buffers(self.command_pool.unwrap(), &[command_buffer]);
+        }
+    }
+
+    fn copy_buffer_to_image(&self, buffer: vk::Buffer, image: vk::Image, width: u32, height: u32) {
+        let command_buffer = self.begin_single_time_commands();
+
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+
+        unsafe {
+            self.device.as_ref().unwrap().cmd_copy_buffer_to_image(
+                command_buffer,
+                buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+
+        self.end_single_time_commands(command_buffer);
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_command_buffers(self.command_pool.unwrap(), &[command_buffer]);
+        }
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -1783,6 +2020,22 @@ impl Drop for Vulkan {
                     .as_ref()
                     .unwrap()
                     .destroy_buffer(vertex_buffer, None);
+            }
+        }
+        if let Some(texture_image_memory) = self.texture_image_memory.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .free_memory(texture_image_memory, None);
+            }
+        }
+        if let Some(texture_image) = self.texture_image.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image(texture_image, None);
             }
         }
         if let Some(command_pool) = self.command_pool.take() {
