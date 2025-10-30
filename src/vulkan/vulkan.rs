@@ -69,6 +69,8 @@ pub struct Vulkan {
     descriptor_sets: Option<Vec<vk::DescriptorSet>>,
     texture_image: Option<vk::Image>,
     texture_image_memory: Option<vk::DeviceMemory>,
+    texture_image_view: Option<vk::ImageView>,
+    texture_sampler: Option<vk::Sampler>,
 }
 
 impl Vulkan {
@@ -112,6 +114,8 @@ impl Vulkan {
             descriptor_sets: None,
             texture_image: None,
             texture_image_memory: None,
+            texture_image_view: None,
+            texture_sampler: None,
         }
     }
 
@@ -157,6 +161,8 @@ impl Vulkan {
         self.create_graphics_pipeline();
         self.create_command_pool();
         self.create_texture_image();
+        self.create_texture_image_view();
+        self.create_texture_sampler();
         self.create_vertex_buffer();
         self.create_index_buffer();
         self.create_uniform_buffers();
@@ -304,6 +310,10 @@ impl Vulkan {
             if device_features.geometry_shader == vk::FALSE
                 || device_properties.api_version < vk::make_api_version(0, 1, 3, 0)
             {
+                continue;
+            }
+
+            if device_features.sampler_anisotropy == vk::FALSE {
                 continue;
             }
 
@@ -455,7 +465,7 @@ impl Vulkan {
             s_type: vk::StructureType::PHYSICAL_DEVICE_FEATURES_2,
             p_next: &mut sync2_features as *mut _ as *mut std::ffi::c_void,
             features: vk::PhysicalDeviceFeatures {
-                // optional: enable more basic device features here
+                sampler_anisotropy: vk::TRUE,
                 ..Default::default()
             },
             ..Default::default()
@@ -638,10 +648,11 @@ impl Vulkan {
         self.swap_chain_extent = Some(swap_chain_extent);
     }
 
-    fn create_image_views(&mut self) {
-        let image_view_create_info = vk::ImageViewCreateInfo {
+    fn create_image_view(&self, image: vk::Image, format: vk::Format) -> vk::ImageView {
+        let view_info = vk::ImageViewCreateInfo {
+            image: image,
             view_type: vk::ImageViewType::TYPE_2D,
-            format: self.swap_chain_image_format.unwrap(),
+            format: format,
             subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -651,20 +662,19 @@ impl Vulkan {
             },
             ..Default::default()
         };
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_image_view(&view_info, None)
+                .expect("Failed to create image view")
+        }
+    }
 
+    fn create_image_views(&mut self) {
         self.swap_chain_image_views = Some(Vec::new());
         for &image in self.swap_chain_images.as_ref().unwrap() {
-            let create_info = vk::ImageViewCreateInfo {
-                image: image,
-                ..image_view_create_info
-            };
-            let image_view = unsafe {
-                self.device
-                    .as_ref()
-                    .unwrap()
-                    .create_image_view(&create_info, None)
-                    .expect("Failed to create image view")
-            };
+            let image_view = self.create_image_view(image, self.swap_chain_image_format.unwrap());
             self.swap_chain_image_views
                 .as_mut()
                 .unwrap()
@@ -1914,6 +1924,46 @@ impl Vulkan {
         }
     }
 
+    fn create_texture_image_view(&mut self) {
+        self.texture_image_view =
+            Some(self.create_image_view(self.texture_image.unwrap(), vk::Format::R8G8B8A8_SRGB));
+    }
+
+    fn create_texture_sampler(&mut self) {
+        let properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_properties(self.physical_device.unwrap())
+        };
+        let sampler_info = vk::SamplerCreateInfo {
+            s_type: vk::StructureType::SAMPLER_CREATE_INFO,
+            mag_filter: vk::Filter::LINEAR,
+            min_filter: vk::Filter::LINEAR,
+            address_mode_u: vk::SamplerAddressMode::REPEAT,
+            address_mode_v: vk::SamplerAddressMode::REPEAT,
+            address_mode_w: vk::SamplerAddressMode::REPEAT,
+            anisotropy_enable: vk::TRUE,
+            max_anisotropy: properties.limits.max_sampler_anisotropy,
+            border_color: vk::BorderColor::INT_OPAQUE_BLACK,
+            unnormalized_coordinates: vk::FALSE,
+            compare_enable: vk::FALSE,
+            compare_op: vk::CompareOp::ALWAYS,
+            mipmap_mode: vk::SamplerMipmapMode::LINEAR,
+            mip_lod_bias: 0.0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            ..Default::default()
+        };
+        self.texture_sampler = Some(unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .create_sampler(&sampler_info, None)
+                .expect("Failed to create texture sampler")
+        });
+    }
+
     fn main_loop(&mut self) {
         while !self.window.as_ref().unwrap().should_close() {
             self.glfw.as_mut().unwrap().poll_events();
@@ -2020,6 +2070,22 @@ impl Drop for Vulkan {
                     .as_ref()
                     .unwrap()
                     .destroy_buffer(vertex_buffer, None);
+            }
+        }
+        if let Some(texture_sampler) = self.texture_sampler.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_sampler(texture_sampler, None);
+            }
+        }
+        if let Some(texture_image_view) = self.texture_image_view.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image_view(texture_image_view, None);
             }
         }
         if let Some(texture_image_memory) = self.texture_image_memory.take() {
