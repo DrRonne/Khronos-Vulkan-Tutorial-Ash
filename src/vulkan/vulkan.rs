@@ -1538,9 +1538,17 @@ impl Vulkan {
             p_immutable_samplers: std::ptr::null(),
             ..Default::default()
         };
+        let sampler_layout_binding = vk::DescriptorSetLayoutBinding {
+            binding: 1,
+            descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            p_immutable_samplers: std::ptr::null(),
+            ..Default::default()
+        };
         let layout_info = vk::DescriptorSetLayoutCreateInfo {
-            binding_count: 1,
-            p_bindings: &ubo_layout_binding,
+            binding_count: 2,
+            p_bindings: [ubo_layout_binding, sampler_layout_binding].as_ptr(),
             ..Default::default()
         };
         self.descriptor_set_layout = Some(unsafe {
@@ -1616,13 +1624,19 @@ impl Vulkan {
     }
 
     fn create_descriptor_pool(&mut self) {
-        let pool_size = vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::UNIFORM_BUFFER,
-            descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
-        };
+        let pool_size = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: MAX_FRAMES_IN_FLIGHT as u32,
+            },
+        ];
         let pool_info = vk::DescriptorPoolCreateInfo {
-            pool_size_count: 1,
-            p_pool_sizes: &pool_size,
+            pool_size_count: pool_size.len() as u32,
+            p_pool_sizes: pool_size.as_ptr(),
             max_sets: MAX_FRAMES_IN_FLIGHT as u32,
             ..Default::default()
         };
@@ -1657,20 +1671,36 @@ impl Vulkan {
                 offset: 0,
                 range: std::mem::size_of::<UniformBufferObject>() as u64,
             };
-            let descriptor_write = vk::WriteDescriptorSet {
-                dst_set: self.descriptor_sets.as_ref().unwrap()[i],
-                dst_binding: 0,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
-                p_buffer_info: &buffer_info,
-                ..Default::default()
+            let image_info = vk::DescriptorImageInfo {
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                image_view: self.texture_image_view.unwrap(),
+                sampler: self.texture_sampler.unwrap(),
             };
+            let descriptor_writes = [
+                vk::WriteDescriptorSet {
+                    dst_set: self.descriptor_sets.as_ref().unwrap()[i],
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+                    p_buffer_info: &buffer_info,
+                    ..Default::default()
+                },
+                vk::WriteDescriptorSet {
+                    dst_set: self.descriptor_sets.as_ref().unwrap()[i],
+                    dst_binding: 1,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    p_image_info: &image_info,
+                    ..Default::default()
+                },
+            ];
             unsafe {
                 self.device
                     .as_ref()
                     .unwrap()
-                    .update_descriptor_sets(&[descriptor_write], &[]);
+                    .update_descriptor_sets(&descriptor_writes, &[]);
             }
         }
     }
