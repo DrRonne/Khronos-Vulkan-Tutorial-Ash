@@ -11,10 +11,12 @@ use std::{
 };
 
 use crate::vulkan::uniform_buffer_object::UniformBufferObject;
-use crate::vulkan::vertex::{INDICES, VERTICES, Vertex};
+use crate::vulkan::vertex::Vertex;
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 600;
+const MODEL_PATH: &str = "src/vulkan/meshes/viking_room.obj";
+const TEXTURE_PATH: &str = "src/vulkan/textures/viking_room.png";
 
 const ENABLE_VALIDATION_LAYERS: bool = true;
 const VALIDATION_LAYERS: [&str; 1] = ["VK_LAYER_KHRONOS_validation"];
@@ -58,6 +60,8 @@ pub struct Vulkan {
     current_frame: usize,
     semaphore_index: usize,
     framebuffer_resized: Arc<AtomicBool>,
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
     vertex_buffer: Option<vk::Buffer>,
     vertex_buffer_memory: Option<vk::DeviceMemory>,
     index_buffer: Option<vk::Buffer>,
@@ -106,6 +110,8 @@ impl Vulkan {
             current_frame: 0,
             semaphore_index: 0,
             framebuffer_resized: Arc::new(AtomicBool::new(false)),
+            vertices: Vec::<Vertex>::new(),
+            indices: Vec::<u32>::new(),
             vertex_buffer: None,
             vertex_buffer_memory: None,
             index_buffer: None,
@@ -170,6 +176,7 @@ impl Vulkan {
         self.create_texture_image();
         self.create_texture_image_view();
         self.create_texture_sampler();
+        self.load_model();
         self.create_vertex_buffer();
         self.create_index_buffer();
         self.create_uniform_buffers();
@@ -1120,7 +1127,7 @@ impl Vulkan {
             );
             self.device.as_ref().unwrap().cmd_draw_indexed(
                 self.command_buffers.as_ref().unwrap()[self.current_frame],
-                INDICES.len() as u32,
+                self.indices.len() as u32,
                 1,
                 0,
                 0,
@@ -1526,7 +1533,7 @@ impl Vulkan {
     }
 
     fn create_vertex_buffer(&mut self) {
-        let buffer_size = (std::mem::size_of::<Vertex>() * VERTICES.len()) as u64;
+        let buffer_size = (std::mem::size_of::<Vertex>() * self.vertices.len()) as u64;
 
         let (staging_buffer, staging_buffer_memory) = self.create_buffer(
             buffer_size,
@@ -1547,7 +1554,7 @@ impl Vulkan {
                 .expect("Failed to map vertex buffer memory") as *mut Vertex
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(VERTICES.as_ptr(), data, VERTICES.len() as usize);
+            std::ptr::copy_nonoverlapping(self.vertices.as_ptr(), data, self.vertices.len() as usize);
         }
         unsafe {
             self.device
@@ -1580,7 +1587,7 @@ impl Vulkan {
     }
 
     fn create_index_buffer(&mut self) {
-        let buffer_size = (std::mem::size_of::<u32>() * INDICES.len()) as u64;
+        let buffer_size = (std::mem::size_of::<u32>() * self.indices.len()) as u64;
 
         let (staging_buffer, staging_buffer_memory) = self.create_buffer(
             buffer_size,
@@ -1601,7 +1608,7 @@ impl Vulkan {
                 .expect("Failed to map vertex buffer memory") as *mut u32
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(INDICES.as_ptr(), data, INDICES.len() as usize);
+            std::ptr::copy_nonoverlapping(self.indices.as_ptr(), data, self.indices.len() as usize);
         }
         unsafe {
             self.device
@@ -1876,12 +1883,11 @@ impl Vulkan {
     }
 
     fn create_texture_image(&mut self) {
-        let tex_data = image::open("src/vulkan/textures/texture.jpg")
+        let img = image::open(TEXTURE_PATH)
             .unwrap()
-            .to_rgba8()
-            .into_raw();
-        let tex_width = 512;
-        let tex_height = 512;
+            .to_rgba8();
+        let (tex_width, tex_height) = img.dimensions();
+        let tex_data = img.into_raw();
         let tex_channels = 4;
 
         let (staging_buffer, staging_buffer_memory) = self.create_buffer(
@@ -2172,6 +2178,56 @@ impl Vulkan {
         self.depth_image_memory = Some(depth_image_memory);
         self.depth_image_view =
             Some(self.create_image_view(depth_image, format, vk::ImageAspectFlags::DEPTH));
+    }
+
+    fn load_model(&mut self) {
+        let (models, _materials) =
+            tobj::load_obj(std::path::Path::new(MODEL_PATH), &tobj::LoadOptions::default())
+                .expect("Failed to load model");
+
+        self.vertices.clear();
+        self.indices.clear();
+
+        let mut unique_vertices = std::collections::HashMap::<Vertex, u32>::new();
+
+        for model in models {
+            let mesh = model.mesh;
+            let positions = mesh.positions;
+            let texcoords = mesh.texcoords;
+
+            for index in mesh.indices {
+                let i = index as usize;
+                let pi = i * 3;
+                let pos = glm::vec3(
+                    positions[pi],
+                    positions[pi + 1],
+                    positions[pi + 2],
+                );
+
+                let tex = if !texcoords.is_empty() {
+                    let ti = i * 2;
+                    glm::vec2(texcoords[ti], 1.0f32 - texcoords[ti + 1])
+                } else {
+                    glm::vec2(0.0, 0.0)
+                };
+
+                let vertex = Vertex {
+                    pos,
+                    color: glm::vec3(1.0, 1.0, 1.0),
+                    tex_coord: tex,
+                };
+
+                if unique_vertices.contains_key(&vertex) {
+                    self.indices
+                        .push(*unique_vertices.get(&vertex).unwrap());
+                } else {
+                    let vertex_index = self.vertices.len() as u32;
+                    self.vertices.push(vertex);
+                    unique_vertices.insert(vertex, vertex_index);
+                    self.indices.push(vertex_index);
+                }
+            }
+        }
     }
 
     fn main_loop(&mut self) {
