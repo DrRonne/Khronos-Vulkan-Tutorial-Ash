@@ -71,6 +71,7 @@ pub struct Vulkan {
     instant: Instant,
     descriptor_pool: Option<vk::DescriptorPool>,
     descriptor_sets: Option<Vec<vk::DescriptorSet>>,
+    mip_levels: u32,
     texture_image: Option<vk::Image>,
     texture_image_memory: Option<vk::DeviceMemory>,
     texture_image_view: Option<vk::ImageView>,
@@ -121,6 +122,7 @@ impl Vulkan {
             instant: Instant::now(),
             descriptor_pool: None,
             descriptor_sets: None,
+            mip_levels: 0,
             texture_image: None,
             texture_image_memory: None,
             texture_image_view: None,
@@ -666,6 +668,7 @@ impl Vulkan {
         &self,
         image: vk::Image,
         format: vk::Format,
+        mip_levels: u32,
         aspect_flags: vk::ImageAspectFlags,
     ) -> vk::ImageView {
         let view_info = vk::ImageViewCreateInfo {
@@ -675,7 +678,7 @@ impl Vulkan {
             subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: aspect_flags,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: mip_levels,
                 base_array_layer: 0,
                 layer_count: 1,
             },
@@ -696,6 +699,7 @@ impl Vulkan {
             let image_view = self.create_image_view(
                 image,
                 self.swap_chain_image_format.unwrap(),
+                1,
                 vk::ImageAspectFlags::COLOR,
             );
             self.swap_chain_image_views
@@ -1554,7 +1558,11 @@ impl Vulkan {
                 .expect("Failed to map vertex buffer memory") as *mut Vertex
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(self.vertices.as_ptr(), data, self.vertices.len() as usize);
+            std::ptr::copy_nonoverlapping(
+                self.vertices.as_ptr(),
+                data,
+                self.vertices.len() as usize,
+            );
         }
         unsafe {
             self.device
@@ -1820,6 +1828,7 @@ impl Vulkan {
         &mut self,
         width: u32,
         height: u32,
+        mip_levels: u32,
         format: vk::Format,
         tiling: vk::ImageTiling,
         usage: vk::ImageUsageFlags,
@@ -1834,7 +1843,7 @@ impl Vulkan {
                 height,
                 depth: 1,
             },
-            mip_levels: 1,
+            mip_levels: mip_levels,
             array_layers: 1,
             samples: vk::SampleCountFlags::TYPE_1,
             tiling,
@@ -1883,12 +1892,11 @@ impl Vulkan {
     }
 
     fn create_texture_image(&mut self) {
-        let img = image::open(TEXTURE_PATH)
-            .unwrap()
-            .to_rgba8();
+        let img = image::open(TEXTURE_PATH).unwrap().to_rgba8();
         let (tex_width, tex_height) = img.dimensions();
         let tex_data = img.into_raw();
         let tex_channels = 4;
+        self.mip_levels = glm::log2(std::cmp::max(tex_width, tex_height) as f32).floor() as u32 + 1;
 
         let (staging_buffer, staging_buffer_memory) = self.create_buffer(
             (tex_width * tex_height * tex_channels) as u64,
@@ -1921,9 +1929,12 @@ impl Vulkan {
         let (texture_image, texture_image_memory) = self.create_image(
             tex_width,
             tex_height,
+            self.mip_levels,
             vk::Format::R8G8B8A8_SRGB,
             vk::ImageTiling::OPTIMAL,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         );
         self.texture_image = Some(texture_image);
@@ -1933,12 +1944,21 @@ impl Vulkan {
             texture_image,
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            self.mip_levels,
         );
         self.copy_buffer_to_image(staging_buffer, texture_image, tex_width, tex_height);
-        self.transition_image_texture_layout(
+        // self.transition_image_texture_layout(
+        //     texture_image,
+        //     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        //     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        //     self.mip_levels,
+        // );
+        self.generate_mip_maps(
             texture_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::Format::R8G8B8A8_SRGB,
+            tex_width,
+            tex_height,
+            self.mip_levels,
         );
 
         // Clean up staging buffer
@@ -1959,6 +1979,7 @@ impl Vulkan {
         image: vk::Image,
         old_layout: vk::ImageLayout,
         new_layout: vk::ImageLayout,
+        mip_levels: u32,
     ) {
         let command_buffer = self.begin_single_time_commands();
 
@@ -1971,7 +1992,7 @@ impl Vulkan {
             subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: mip_levels,
                 base_array_layer: 0,
                 layer_count: 1,
             },
@@ -2084,6 +2105,7 @@ impl Vulkan {
         self.texture_image_view = Some(self.create_image_view(
             self.texture_image.unwrap(),
             vk::Format::R8G8B8A8_SRGB,
+            self.mip_levels,
             vk::ImageAspectFlags::COLOR,
         ));
     }
@@ -2110,8 +2132,6 @@ impl Vulkan {
             compare_op: vk::CompareOp::ALWAYS,
             mipmap_mode: vk::SamplerMipmapMode::LINEAR,
             mip_lod_bias: 0.0,
-            min_lod: 0.0,
-            max_lod: 0.0,
             ..Default::default()
         };
         self.texture_sampler = Some(unsafe {
@@ -2169,6 +2189,7 @@ impl Vulkan {
         let (depth_image, depth_image_memory) = self.create_image(
             self.swap_chain_extent.unwrap().width,
             self.swap_chain_extent.unwrap().height,
+            1,
             format,
             vk::ImageTiling::OPTIMAL,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
@@ -2177,13 +2198,15 @@ impl Vulkan {
         self.depth_image = Some(depth_image);
         self.depth_image_memory = Some(depth_image_memory);
         self.depth_image_view =
-            Some(self.create_image_view(depth_image, format, vk::ImageAspectFlags::DEPTH));
+            Some(self.create_image_view(depth_image, format, 1, vk::ImageAspectFlags::DEPTH));
     }
 
     fn load_model(&mut self) {
-        let (models, _materials) =
-            tobj::load_obj(std::path::Path::new(MODEL_PATH), &tobj::LoadOptions::default())
-                .expect("Failed to load model");
+        let (models, _materials) = tobj::load_obj(
+            std::path::Path::new(MODEL_PATH),
+            &tobj::LoadOptions::default(),
+        )
+        .expect("Failed to load model");
 
         self.vertices.clear();
         self.indices.clear();
@@ -2198,11 +2221,7 @@ impl Vulkan {
             for index in mesh.indices {
                 let i = index as usize;
                 let pi = i * 3;
-                let pos = glm::vec3(
-                    positions[pi],
-                    positions[pi + 1],
-                    positions[pi + 2],
-                );
+                let pos = glm::vec3(positions[pi], positions[pi + 1], positions[pi + 2]);
 
                 let tex = if !texcoords.is_empty() {
                     let ti = i * 2;
@@ -2218,8 +2237,7 @@ impl Vulkan {
                 };
 
                 if unique_vertices.contains_key(&vertex) {
-                    self.indices
-                        .push(*unique_vertices.get(&vertex).unwrap());
+                    self.indices.push(*unique_vertices.get(&vertex).unwrap());
                 } else {
                     let vertex_index = self.vertices.len() as u32;
                     self.vertices.push(vertex);
@@ -2227,6 +2245,187 @@ impl Vulkan {
                     self.indices.push(vertex_index);
                 }
             }
+        }
+    }
+
+    fn generate_mip_maps(
+        &mut self,
+        image: vk::Image,
+        format: vk::Format,
+        tex_width: u32,
+        tex_height: u32,
+        mip_levels: u32,
+    ) {
+        let format_properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_format_properties(self.physical_device.unwrap(), format)
+        };
+        if !format_properties
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        {
+            panic!("Texture image format does not support linear blitting!");
+        }
+
+        let command_buffer = self.begin_single_time_commands();
+
+        let mut mip_width = tex_width as i32;
+        let mut mip_height = tex_height as i32;
+
+        for i in 1..mip_levels {
+            // Transition mip (i-1) from TRANSFER_DST -> TRANSFER_SRC
+            let barrier_dst_to_src = vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: i - 1,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            };
+
+            unsafe {
+                self.device.as_ref().unwrap().cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier_dst_to_src],
+                );
+            }
+
+            // Blit from mip (i-1) -> mip i
+            let blit = vk::ImageBlit {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: i - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: mip_width,
+                        y: mip_height,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: i,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: if mip_width > 1 { mip_width / 2 } else { 1 },
+                        y: if mip_height > 1 { mip_height / 2 } else { 1 },
+                        z: 1,
+                    },
+                ],
+            };
+
+            unsafe {
+                self.device.as_ref().unwrap().cmd_blit_image(
+                    command_buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+            }
+
+            // Transition mip (i-1) from TRANSFER_SRC -> SHADER_READ_ONLY_OPTIMAL
+            let barrier_src_to_read = vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                dst_access_mask: vk::AccessFlags::SHADER_READ,
+                old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: i - 1,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            };
+
+            unsafe {
+                self.device.as_ref().unwrap().cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier_src_to_read],
+                );
+            }
+
+            if mip_width > 1 {
+                mip_width /= 2;
+            }
+            if mip_height > 1 {
+                mip_height /= 2;
+            }
+        }
+
+        // Transition last mip level (mip_levels - 1) from TRANSFER_DST -> SHADER_READ_ONLY_OPTIMAL
+        let barrier_last = vk::ImageMemoryBarrier {
+            src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+            dst_access_mask: vk::AccessFlags::SHADER_READ,
+            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: mip_levels - 1,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            ..Default::default()
+        };
+        unsafe {
+            self.device.as_ref().unwrap().cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier_last],
+            );
+        }
+
+        self.end_single_time_commands(command_buffer);
+
+        unsafe {
+            self.device
+                .as_ref()
+                .unwrap()
+                .free_command_buffers(self.command_pool.unwrap(), &[command_buffer]);
         }
     }
 

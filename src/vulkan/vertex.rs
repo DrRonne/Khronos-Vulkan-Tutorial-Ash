@@ -1,8 +1,7 @@
-use std::hash::{Hash, Hasher};
 use ash::vk;
 use glm::{Vector2, Vector3};
 use memoffset::offset_of;
-
+use std::hash::{Hash, Hasher};
 
 #[derive(Copy, Clone)]
 pub struct Vertex {
