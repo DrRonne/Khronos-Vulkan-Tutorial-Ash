@@ -79,6 +79,10 @@ pub struct Vulkan {
     depth_image: Option<vk::Image>,
     depth_image_memory: Option<vk::DeviceMemory>,
     depth_image_view: Option<vk::ImageView>,
+    msaa_samples: vk::SampleCountFlags,
+    color_image: Option<vk::Image>,
+    color_image_memory: Option<vk::DeviceMemory>,
+    color_image_view: Option<vk::ImageView>,
 }
 
 impl Vulkan {
@@ -130,6 +134,10 @@ impl Vulkan {
             depth_image: None,
             depth_image_memory: None,
             depth_image_view: None,
+            msaa_samples: vk::SampleCountFlags::TYPE_1,
+            color_image: None,
+            color_image_memory: None,
+            color_image_view: None,
         }
     }
 
@@ -174,6 +182,7 @@ impl Vulkan {
         self.create_descriptor_set_layout();
         self.create_graphics_pipeline();
         self.create_command_pool();
+        self.create_color_resources();
         self.create_depth_resources();
         self.create_texture_image();
         self.create_texture_image_view();
@@ -365,6 +374,7 @@ impl Vulkan {
             if score >= max_score {
                 max_score = score;
                 self.physical_device = Some(device);
+                self.msaa_samples = self.get_max_usable_sample_count();
             }
         }
 
@@ -793,7 +803,7 @@ impl Vulkan {
         let multisampling = vk::PipelineMultisampleStateCreateInfo {
             s_type: vk::StructureType::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             sample_shading_enable: vk::FALSE,
-            rasterization_samples: vk::SampleCountFlags::TYPE_1,
+            rasterization_samples: self.msaa_samples,
             ..Default::default()
         };
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo {
@@ -1051,7 +1061,10 @@ impl Vulkan {
         };
         let color_attachment_info = vk::RenderingAttachmentInfo {
             s_type: vk::StructureType::RENDERING_ATTACHMENT_INFO,
-            image_view: self.swap_chain_image_views.as_ref().unwrap()[image_index as usize],
+            image_view: self.color_image_view.unwrap(),
+            resolve_mode: vk::ResolveModeFlags::AVERAGE,
+            resolve_image_view: self.swap_chain_image_views.as_ref().unwrap()[image_index as usize],
+            resolve_image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             load_op: vk::AttachmentLoadOp::CLEAR,
             store_op: vk::AttachmentStoreOp::STORE,
@@ -1060,7 +1073,7 @@ impl Vulkan {
         };
         let depth_attachment_info = vk::RenderingAttachmentInfo {
             image_view: self.depth_image_view.unwrap(),
-            image_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            image_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
             load_op: vk::AttachmentLoadOp::CLEAR,
             store_op: vk::AttachmentStoreOp::DONT_CARE,
             clear_value: clear_depth,
@@ -1347,6 +1360,30 @@ impl Vulkan {
                     .destroy_image(depth_image, None);
             }
         }
+        if let Some(color_image_view) = self.color_image_view.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image_view(color_image_view, None);
+            }
+        }
+        if let Some(color_image_memory) = self.color_image_memory.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .free_memory(color_image_memory, None);
+            }
+        }
+        if let Some(color_image) = self.color_image.take() {
+            unsafe {
+                self.device
+                    .as_ref()
+                    .unwrap()
+                    .destroy_image(color_image, None);
+            }
+        }
         if let Some(image_views) = self.swap_chain_image_views.take() {
             for image_view in image_views {
                 unsafe {
@@ -1385,6 +1422,7 @@ impl Vulkan {
 
         self.create_swap_chain();
         self.create_image_views();
+        self.create_color_resources();
         self.create_depth_resources();
     }
 
@@ -1829,6 +1867,7 @@ impl Vulkan {
         width: u32,
         height: u32,
         mip_levels: u32,
+        num_samples: vk::SampleCountFlags,
         format: vk::Format,
         tiling: vk::ImageTiling,
         usage: vk::ImageUsageFlags,
@@ -1845,7 +1884,7 @@ impl Vulkan {
             },
             mip_levels: mip_levels,
             array_layers: 1,
-            samples: vk::SampleCountFlags::TYPE_1,
+            samples: num_samples,
             tiling,
             usage,
             sharing_mode: vk::SharingMode::EXCLUSIVE,
@@ -1930,6 +1969,7 @@ impl Vulkan {
             tex_width,
             tex_height,
             self.mip_levels,
+            vk::SampleCountFlags::TYPE_1,
             vk::Format::R8G8B8A8_SRGB,
             vk::ImageTiling::OPTIMAL,
             vk::ImageUsageFlags::TRANSFER_DST
@@ -2190,6 +2230,7 @@ impl Vulkan {
             self.swap_chain_extent.unwrap().width,
             self.swap_chain_extent.unwrap().height,
             1,
+            self.msaa_samples,
             format,
             vk::ImageTiling::OPTIMAL,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
@@ -2427,6 +2468,50 @@ impl Vulkan {
                 .unwrap()
                 .free_command_buffers(self.command_pool.unwrap(), &[command_buffer]);
         }
+    }
+
+    fn get_max_usable_sample_count(&self) -> vk::SampleCountFlags {
+        let properties = unsafe {
+            self.instance
+                .as_ref()
+                .unwrap()
+                .get_physical_device_properties(self.physical_device.unwrap())
+        };
+        let counts = properties.limits.framebuffer_color_sample_counts
+            & properties.limits.framebuffer_depth_sample_counts;
+        if counts.contains(vk::SampleCountFlags::TYPE_64) {
+            vk::SampleCountFlags::TYPE_64
+        } else if counts.contains(vk::SampleCountFlags::TYPE_32) {
+            vk::SampleCountFlags::TYPE_32
+        } else if counts.contains(vk::SampleCountFlags::TYPE_16) {
+            vk::SampleCountFlags::TYPE_16
+        } else if counts.contains(vk::SampleCountFlags::TYPE_8) {
+            vk::SampleCountFlags::TYPE_8
+        } else if counts.contains(vk::SampleCountFlags::TYPE_4) {
+            vk::SampleCountFlags::TYPE_4
+        } else if counts.contains(vk::SampleCountFlags::TYPE_2) {
+            vk::SampleCountFlags::TYPE_2
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        }
+    }
+
+    fn create_color_resources(&mut self) {
+        let color_format = self.swap_chain_image_format.unwrap();
+        let (color_image, color_image_memory) = self.create_image(
+            self.swap_chain_extent.unwrap().width,
+            self.swap_chain_extent.unwrap().height,
+            1,
+            self.msaa_samples,
+            color_format,
+            vk::ImageTiling::OPTIMAL,
+            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        );
+        self.color_image = Some(color_image);
+        self.color_image_memory = Some(color_image_memory);
+        self.color_image_view =
+            Some(self.create_image_view(color_image, color_format, 1, vk::ImageAspectFlags::COLOR));
     }
 
     fn main_loop(&mut self) {
