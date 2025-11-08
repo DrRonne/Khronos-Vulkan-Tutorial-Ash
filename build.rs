@@ -28,6 +28,8 @@ fn main() {
                 .arg("vertMain")
                 .arg("-entry")
                 .arg("fragMain")
+                .arg("-entry")
+                .arg("compMain")
                 .arg("-o")
                 .arg(&output_path)
                 .status()

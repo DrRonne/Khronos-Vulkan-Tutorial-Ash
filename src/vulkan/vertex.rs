@@ -42,6 +42,7 @@ impl Hash for Vertex {
     }
 }
 
+#[allow(dead_code)]
 impl Vertex {
     pub fn get_binding_description() -> vk::VertexInputBindingDescription {
         vk::VertexInputBindingDescription {
